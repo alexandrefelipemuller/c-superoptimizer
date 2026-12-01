@@ -2117,6 +2117,11 @@ bool emittedCopiesArray(const Stmt& program, const CFunctionAbi& abi) {
            writesArrayBeyondResult(program.body, /*topLevel=*/true);
 }
 
+void rejectHiddenArrayWrites(const CImport& imp) {
+    if (emittedCopiesArray(*imp.program, imp.abi))
+        throw CImportError("a function that returns a value and also writes the array is not supported");
+}
+
 bool needsAdapter(const CFunctionAbi& abi) {
     return abi.kind == CFunctionAbi::Kind::Array && (abi.structFields > 0 || abi.pointee != "int");
 }

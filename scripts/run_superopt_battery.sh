@@ -24,8 +24,9 @@ one() {
     [ "$ttop" -gt 0 ] && extra="--time-top $ttop --work-dir $out/w_$tag"
     timeout $((secs * 4 + 300)) ./algosearch superopt "$f" --seconds "$secs" --seed "$seed" --out "$out/$tag.found.c" \
         $extra $more > "$out/$tag.log" 2>&1
+    rc=$?
     rm -rf "$out/w_$tag"
-    echo "rc $?" >> "$out/$tag.log"
+    echo "rc $rc" >> "$out/$tag.log"
 }
 export -f one
 for f in $SAMPLES; do for seed in $SEEDS; do echo "$f $seed"; done; done |
@@ -39,12 +40,12 @@ for f in $SAMPLES; do for seed in $SEEDS; do
         chk=$(python3 scripts/c_roundtrip.py "$f" --candidate "$OUT/$tag.found.c" $RT --workdir "$OUT/rt_$tag" | head -1)
         case "$chk" in OK*) eq=EQUIVALENT ;; *) eq=NOT_EQUIVALENT ;; esac
         m=$(python3 scripts/c_speedup.py "$f" "$OUT/$tag.found.c" $EV --workdir "$OUT/sp_$tag")
-        sp=$(echo "$m" | grep -oE 'speedup [0-9.]+' | cut -d' ' -f2)
+        sp=$(echo "$m" | grep -oE '\bspeedup [0-9.]+' | cut -d' ' -f2)
         bo=$(echo "$m" | grep -oE 'by_order [0-9./]+' | cut -d' ' -f2)
         rn=$(echo "$m" | grep -oE 'ref_ns [0-9.]+' | cut -d' ' -f2)
         cn=$(echo "$m" | grep -oE 'cand_ns [0-9.]+' | cut -d' ' -f2)
         mi=$(python3 scripts/c_speedup.py "$f" "$OUT/$tag.found.c" --inline $EV --workdir "$OUT/spi_$tag")
-        isp=$(echo "$mi" | grep -oE 'speedup [0-9.]+' | cut -d' ' -f2)
+        isp=$(echo "$mi" | grep -oE '\bspeedup [0-9.]+' | cut -d' ' -f2)
         irn=$(echo "$mi" | grep -oE 'ref_ns [0-9.]+' | cut -d' ' -f2)
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$seed" "$(get verified)" "$(get reference_cost)" \
@@ -56,8 +57,8 @@ done; done
 printf 'sample\tself_call\tself_inline\n' > "$OUT/self_control.tsv"
 for f in $SAMPLES; do
     s=$(basename "$f" .c)
-    a=$(python3 scripts/c_speedup.py "$f" "$f" $EV --workdir "$OUT/self_$s" | grep -oE 'speedup [0-9.]+' | cut -d' ' -f2)
-    b=$(python3 scripts/c_speedup.py "$f" "$f" --inline $EV --workdir "$OUT/selfi_$s" | grep -oE 'speedup [0-9.]+' | cut -d' ' -f2)
+    a=$(python3 scripts/c_speedup.py "$f" "$f" $EV --workdir "$OUT/self_$s" | grep -oE '\bspeedup [0-9.]+' | cut -d' ' -f2)
+    b=$(python3 scripts/c_speedup.py "$f" "$f" --inline $EV --workdir "$OUT/selfi_$s" | grep -oE '\bspeedup [0-9.]+' | cut -d' ' -f2)
     printf '%s\t%s\t%s\n' "$s" "$a" "$b" >> "$OUT/self_control.tsv"
 done
 echo done > "$OUT/DONE"

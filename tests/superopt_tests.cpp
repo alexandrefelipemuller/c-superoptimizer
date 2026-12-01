@@ -229,6 +229,20 @@ TEST(compiled_exhaustive_check_finds_a_single_wrong_argument) {
     CHECK_EQ(ux.mismatches, 0LL);
 }
 
+TEST(compiled_exhaustive_check_that_times_out_still_reports_mismatches) {
+    std::string slow = "int f(int x) { int c = 0; for (int i = 0; i < 2000; i++) c = c * 31 + (x ^ i); return c; }\n";
+    CompiledTimer timer(slow, importCFunction(slow).abi, {{1}, {2}}, "/tmp/algosearch_exhaustive_test");
+    CompiledTimer::Exhaustive off = timer.exhaustive(
+        "int f(int x) { int c = 0; for (int i = 0; i < 2000; i++) c = c * 31 + (x ^ i);"
+        " return x < -2000000000 ? 0 : c; }\n", 5);
+    CHECK(!off.complete);
+    CHECK(off.mismatches > 0);
+    CHECK(!off.bad.empty() && off.bad[0] < -2000000000);
+    CompiledTimer::Exhaustive same = timer.exhaustive(slow, 5);
+    CHECK(!same.complete);
+    CHECK_EQ(same.mismatches, 0LL);
+}
+
 TEST(superopt_user_workload_keeps_in_domain_inputs_as_tests) {
     auto make = [] {
         return ReferenceProblem(importCFunction("int f(int m, int k) { return 30 + ((0xad5 >> (m - 1)) & 1) + k; }"), 5,
@@ -354,6 +368,31 @@ TEST(superopt_idiom_moves_rewrite_the_planted_dev_shapes_exactly) {
     CHECK(idiomMovesThatApply(d + "p_mod_sub.c") == std::vector<int>{7});
     CHECK(idiomMovesThatApply(d + "p_sum_range.c") == std::vector<int>{8});
     CHECK(idiomMovesThatApply(d + "p_next_pow2.c") == std::vector<int>{10});
+}
+
+TEST(superopt_idiom_swar_move_handles_while_nonzero_bit_loops) {
+    auto check = [](const std::string& src, bool applies) {
+        CImport imp = importCFunction(src);
+        int vars = imp.abi.numVars + 2;
+        Program m = applyAlgorithmicMove(*imp.program, 9, vars, 1, 1);
+        CHECK_EQ(m != nullptr, applies);
+        if (!m) return;
+        std::vector<std::vector<int>> inputs = {{0}, {1}, {2}, {-1}, {INT_MIN}, {INT_MAX}, {0x55555555}};
+        Random r(5);
+        for (int k = 0; k < 500; ++k) inputs.push_back({static_cast<int>(r.engine()())});
+        // a negative x under an arithmetic shift never terminates: outside the domain
+        if (src.find("int x") != std::string::npos && src.find("unsigned") == std::string::npos)
+            for (auto& in : inputs) in[0] &= INT_MAX;
+        CHECK(sameBehaviour(*imp.program, *m, inputs, vars));
+    };
+    check("int f(unsigned x) { int c = 0; while (x) { c += x & 1; x >>= 1; } return c; }", true);
+    check("int f(int x) { int c = 3; while (x != 0) { c += x & 1; x >>= 1; } return c; }", true);
+    check("int f(unsigned x) { int p = 0; while (x) { p ^= x & 1; x >>= 1; } return p; }", true);
+    check("int f(int x) { unsigned c = 0; while (x) { c++; x &= x - 1; } return c; }", true);
+    check("int f(unsigned x) { int p = 0; while (x) { x &= x - 1; p ^= 1; } return p; }", true);
+    check("int f(unsigned x) { int c = 0; while (x) { x >>= 1; c += x & 1; } return c; }", false);
+    check("int f(unsigned x) { int c = 0; while (x) { c += x & 1; x >>= 2; } return c; }", false);
+    check("int f(unsigned x) { int c = 0; while (x) { c++; x >>= 1; } return c; }", false);
 }
 
 TEST(superopt_idiom_moves_never_change_behaviour_on_held_out_samples) {

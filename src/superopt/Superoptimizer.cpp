@@ -113,6 +113,12 @@ ExprPtr B(ExprKind k, ExprPtr a, ExprPtr b) { return makeBinOp(k, std::move(a), 
 
 bool isVarE(const Expr* e, int v) { return e && e->kind == ExprKind::Var && e->varIndex == v; }
 bool isConstE(const Expr* e, int c) { return e && e->kind == ExprKind::IntConst && e->intValue == c; }
+// The x of a loop condition `x` or `x != 0`, else -1.
+int whileNonZeroVar(const Expr& c) {
+    if (c.kind == ExprKind::Var) return c.varIndex;
+    if (c.kind == ExprKind::Ne && c.lhs->kind == ExprKind::Var && isConstE(c.rhs.get(), 0)) return c.lhs->varIndex;
+    return -1;
+}
 
 // `v = v + 1` or `v = 1 + v`.
 bool isIncrement(const Stmt& st, int v) {
@@ -457,6 +463,48 @@ struct Mutator {
                 body.push_back(makeAssign(sv, B(ExprKind::Add, V(sv), std::move(prod))));
                 body.push_back(makeAssign(iv, B(ExprKind::Add, m(), K(1))));
                 out.push_back(makeIf(B(ExprKind::Le, V(iv), m()), std::move(body)));
+            } else if (which == 9 && whileNonZeroVar(c) >= 0) {
+                // Log 213: while (x) { acc = acc (+|^) (x & 1); x = x >> 1; } (arithmetic or logical shift), or
+                // Kernighan's while (x) { acc = acc (+|^) 1; x = x & (x - 1); }. Exact wherever the loop ends
+                // (an arithmetic shift of a negative x never does).
+                int x = whileNonZeroVar(c);
+                if (t < 0 || w.body.size() != 2) continue;
+                int acc = -1, kind = -1, accAt = -1, stepAt = -1;  // kind 0 +, 1 ^
+                bool oneBit = false, kernighan = false;
+                for (int j = 0; j < 2; ++j) {
+                    const Stmt& st = *w.body[static_cast<size_t>(j)];
+                    if (st.kind != StmtKind::Assign) continue;
+                    if (st.varIndex == x) {
+                        const Expr* e = st.valueExpr.get();
+                        if (e->kind == ExprKind::BitAnd && isVarE(e->lhs.get(), x) && e->rhs->kind == ExprKind::Sub &&
+                            isVarE(e->rhs->lhs.get(), x) && isConstE(e->rhs->rhs.get(), 1)) {
+                            kernighan = true;
+                            stepAt = j;
+                            continue;
+                        }
+                        if (e->kind == ExprKind::BitAnd && isConstE(e->rhs.get(), INT_MAX)) e = e->lhs.get();
+                        if (e->kind == ExprKind::Shr && isVarE(e->lhs.get(), x) && isConstE(e->rhs.get(), 1)) stepAt = j;
+                        continue;
+                    }
+                    acc = st.varIndex;
+                    const Expr* d = accumulateOperand(st, acc, ExprKind::Add);
+                    kind = d ? 0 : 1;
+                    if (!d) d = accumulateOperand(st, acc, ExprKind::BitXor);
+                    if (!d) continue;
+                    if (isConstE(d, 1)) oneBit = true;
+                    else if (d->kind != ExprKind::BitAnd || !isVarE(d->lhs.get(), x) || !isConstE(d->rhs.get(), 1)) continue;
+                    accAt = j;
+                }
+                if (accAt < 0 || stepAt < 0 || oneBit != kernighan || (!kernighan && accAt > stepAt)) continue;
+                out.push_back(makeAssign(t, V(x)));
+                if (kind == 0) {
+                    appendPopcount(out, t);
+                    out.push_back(makeAssign(acc, B(ExprKind::Add, V(acc), V(t))));
+                } else {
+                    for (int k = 16; k >= 1; k /= 2) out.push_back(foldStep(t, ExprKind::BitXor, k));
+                    out.push_back(makeAssign(acc, B(ExprKind::BitXor, V(acc), B(ExprKind::BitAnd, V(t), K(1)))));
+                }
+                out.push_back(makeAssign(x, K(0)));
             } else if (which == 9) {  // for (i = 0; i < W; i++) acc = acc (+|^|<<1|) bit(x, i) -> SWAR
                 if (t < 0 || c.kind != ExprKind::Lt || c.lhs->kind != ExprKind::Var || c.rhs->kind != ExprKind::IntConst)
                     continue;
@@ -1605,7 +1653,7 @@ SuperoptResult Superoptimizer::run() {
             if (r[1] > 1.0 + result.noiseThreshold && r[1] > result.measuredSpeedup) {
                 if (exhaustiveOk && src) {
                     CompiledTimer::Exhaustive x = timer->exhaustive(*src);
-                    bool refuted = x.complete && x.mismatches > 0;
+                    bool refuted = x.mismatches > 0;  // also when the check timed out (log 212)
                     if (refuted && !referenceTotal && x.mismatches <= CompiledTimer::maxListed) {
                         refuted = false;
                         for (int v : x.bad)

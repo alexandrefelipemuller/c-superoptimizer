@@ -163,6 +163,20 @@ TEST(c_import_picks_named_function) {
     CHECK_EQ(runImport(imp, {41}, ok)[0], 42);
 }
 
+TEST(c_hidden_array_writes_of_value_returning_function_are_rejected) {
+    auto rejected = [](const std::string& src) {
+        try {
+            rejectHiddenArrayWrites(importCFunction(src));
+        } catch (const CImportError&) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(rejected("int f(int *a, int n) { int w = 0; if (n > 1) { a[1] = a[0]; w = 1; } return w; }"));
+    CHECK(!rejected("int f(int *a, int n) { if (n > 1) return a[1]; return 0; }"));
+    CHECK(!rejected("void f(int *a, int n) { if (n > 1) a[1] = a[0]; }"));
+}
+
 TEST(c_emit_int_array_function_leaves_caller_array_untouched) {
     CImport imp = importCFunction("int f(int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }");
     std::string c = emitCFunction(*imp.program, imp.abi);

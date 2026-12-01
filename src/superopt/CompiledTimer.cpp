@@ -290,16 +290,31 @@ CompiledTimer::Exhaustive CompiledTimer::exhaustive(const std::string& candidate
         x.error = "exhaustive check needs a unary scalar function";
         return x;
     }
-    std::string src = "#include <stdio.h>\n" + prefixFunctions(originalSource_, "ref_", abi_.name) + "\n" +
+    // Log 212: a run that does not finish still refutes. First a 2 s scan in
+    // scattered order (an odd multiplier permutes the 2^32 arguments), then all
+    // of them in order; an alarm before the timeout reports the mismatches seen
+    // so far and exits 3. (An ispr winner wrong above 2^31 passed as `tested`
+    // because its check timed out and the mismatches were lost.)
+    const std::string cap = std::to_string(maxListed);
+    std::string src = "#include <stdio.h>\n#include <signal.h>\n#include <time.h>\n#include <unistd.h>\n" +
+                      prefixFunctions(originalSource_, "ref_", abi_.name) + "\n" +
                       prefixFunctions(candidateSource, "cand_", abi_.name) +
-                      "\nint main(void) {\n"
-                      "    long long bad = 0; static int list[" + std::to_string(maxListed) + "];\n"
-                      "    for (long long y = -2147483648LL; y <= 2147483647LL; y++)\n"
-                      "        if (ref_fn((int)y) != cand_fn((int)y)) { if (bad < " + std::to_string(maxListed) +
-                      ") list[bad] = (int)y; bad++; }\n"
-                      "    printf(\"%lld\\n\", bad);\n"
-                      "    for (long long k = 0; k < bad && k < " + std::to_string(maxListed) +
-                      "; k++) printf(\"%d\\n\", list[k]);\n"
+                      "\nstatic volatile long long bad_; static volatile int list_[" + cap + "];\n"
+                      "static void report_(void) {\n"
+                      "    printf(\"%lld\\n\", bad_);\n"
+                      "    for (long long k = 0; k < bad_ && k < " + cap + "; k++) printf(\"%d\\n\", list_[k]);\n"
+                      "    fflush(stdout);\n}\n"
+                      "static void onAlarm_(int s) { (void)s; report_(); _exit(3); }\n"
+                      "static void check_(int y) {\n"
+                      "    if (ref_fn(y) != cand_fn(y)) { if (bad_ < " + cap + ") list_[bad_] = y; bad_ = bad_ + 1; }\n}\n"
+                      "int main(void) {\n"
+                      "    signal(SIGALRM, onAlarm_); alarm(" + std::to_string(std::max(1, timeoutSeconds - 2)) + ");\n"
+                      "    clock_t end = clock() + 2 * CLOCKS_PER_SEC;\n"
+                      "    for (unsigned k = 0; (k & 63) != 0 || clock() < end; k++) check_((int)(k * 2654435761u));\n"
+                      "    if (bad_ > " + cap + ") { report_(); return 3; }\n"
+                      "    bad_ = 0;\n"
+                      "    for (long long y = -2147483648LL; y <= 2147483647LL; y++) check_((int)y);\n"
+                      "    report_();\n"
                       "    return 0;\n}\n";
     std::string base = workDir_ + "/x" + std::to_string(compilations_++);
     {

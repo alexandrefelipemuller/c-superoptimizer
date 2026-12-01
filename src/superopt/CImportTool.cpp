@@ -93,6 +93,7 @@ int runCImportTool(int argc, char** argv) {
             std::cout << abiAdapter(imp.abi, adapterName, adapterTarget);
             return 0;
         }
+        rejectHiddenArrayWrites(imp);
         if (!programPath.empty()) {
             // Another Mini-C program (e.g. a search result) under FILE's ABI.
             std::string text;
@@ -212,6 +213,7 @@ int runSuperoptTool(int argc, char** argv) {
             return 1;
         }
         CImport imp = importCFunction(source, func);
+        rejectHiddenArrayWrites(imp);
         if (!workloadPath.empty()) {
             // One input per line, as for `c-import --eval`.
             std::ifstream in(workloadPath);
