@@ -464,6 +464,13 @@ TEST(superopt_recipes_match_by_behaviour_whatever_the_loop_shape) {
               "reverse_digits"));
     CHECK(has(matched("int f(int a, int b) { return a > b ? a : b; }"), "max"));
     CHECK(has(matched("int f(int n) { int r = 1; for (int i = 2; i <= n; i++) r *= i; return r; }"), "factorial"));
+    CHECK(has(matched("int f(int n) { int a = 0, b = 1; for (int i = 0; i < n; i++) { int t = a + b; a = b; b = t; } return a; }"),
+              "fibonacci"));
+    CHECK(has(matched("int f(int n) { if (n < 2) return 0; int s = 1; for (int d = 2; d < n; d++) if (n % d == 0) s += d; return s == n; }"),
+              "is_perfect"));
+    CHECK(has(matched("int f(int n) { int s = 0; for (int i = 1; i < n; i++) if (i % 3 == 0 || i % 5 == 0) s += i; return s; }"),
+              "sum_mult35_below"));
+    CHECK(has(matched("int f(int n) { int s = 0; for (int i = 0; i < n; i++) s = s * 2 + 1; return s; }"), "pow2_minus1"));
     // One wrong answer (at 77) keeps a function from matching.
     CHECK(!has(matched("int f(int x) { int n = 0; if (x == 77) return 9; while (x) { n++; x = x & (x - 1); } return n; }"),
                "popcount"));

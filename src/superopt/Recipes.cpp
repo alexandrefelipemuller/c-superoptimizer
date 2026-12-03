@@ -182,6 +182,43 @@ std::vector<Text> catalog() {
     add("binomial", 2,
         "if (y < 0) return 0; if (y > x) return 0; int k = y; if (k > x - k) k = x - k; int r = 1;"
         "for (int i = 1; i <= k; i++) r = r * (x - k + i) / i; return r;");
+    // Added in log 217: sparse predicates as tables, Fibonacci by doubling, more closed-form sums.
+    const std::string perfect = "x == 6 || x == 28 || x == 496 || x == 8128 || x == 33550336";
+    add("is_perfect", 1, "return " + perfect + ";");
+    const std::string armstrong =
+        "x == 153 || x == 370 || x == 371 || x == 407 || x == 1634 || x == 8208 || x == 9474 || x == 54748 || x == 92727 ||"
+        "x == 93084 || x == 548834 || x == 1741725 || x == 4210818 || x == 9800817 || x == 9926315 || x == 24678050 ||"
+        "x == 24678051 || x == 88593477 || x == 146511208 || x == 472335975 || x == 534494836 || x == 912985153";
+    add("is_armstrong", 1, "if (x >= 0) if (x < 10) return 1; return " + armstrong + ";");
+    add("is_armstrong_no0", 1, "if (x > 0) if (x < 10) return 1; return " + armstrong + ";");
+    // F(n) modulo 2^32 by fast doubling from the top bit of n.
+    const std::string fibOfU =
+        "unsigned v = u; int i = 0; if (v >= 65536) { v = v >> 16; i = 16; } if (v >= 256) { v = v >> 8; i = i + 8; }"
+        "if (v >= 16) { v = v >> 4; i = i + 4; } if (v >= 4) { v = v >> 2; i = i + 2; } if (v >= 2) i = i + 1;"
+        "unsigned a = 0; unsigned b = 1; while (i >= 0) { unsigned c = a * (2 * b - a); unsigned d = a * a + b * b;"
+        "if ((u >> i) & 1) { a = d; b = c + d; } else { a = c; b = d; } i--; }";
+    add("fibonacci", 1, "if (x <= 0) return 0; unsigned u = x;" + fibOfU + "return a;");
+    add("fibonacci_neg_id", 1, "if (x < 2) return x; unsigned u = x;" + fibOfU + "return a;");
+    add("fibonacci_from1", 1, "if (x < 0) return 1; unsigned u = x + 1;" + fibOfU + "return a;");
+    add("fibonacci_from1_0", 1, "if (x <= 0) return 1; unsigned u = x + 1;" + fibOfU + "return a;");
+    // Triangular number of m modulo 2^32.
+    auto tri = [](const std::string& m) {
+        return "unsigned m = " + m + "; unsigned t; if (m & 1) t = m * ((m + 1) / 2); else t = (m / 2) * (m + 1);";
+    };
+    for (const auto& [name, top] : {std::pair<const char*, std::string>{"sum_mult35_below", "x - 1"}, {"sum_mult35_to", "x"}}) {
+        std::string body = "if (x <= 0) return 0; unsigned n = " + top + "; unsigned s = 0;";
+        for (const char* k : {"3", "5", "15"})
+            body += "{" + tri(std::string("n / ") + k) + (std::string(k) == "15" ? "s = s - t * 15; }" : "s = s + t * " + std::string(k) + "; }");
+        add(name, 1, body + "return s;");
+    }
+    add("sum_evens_to", 1, "if (x <= 0) return 0; unsigned m = x / 2; return m * (m + 1);");
+    add("sum_evens_below", 1, "if (x <= 0) return 0; unsigned m = (x - 1) / 2; return m * (m + 1);");
+    add("sum_odds_to", 1, "if (x <= 0) return 0; unsigned m = (x + 1) / 2; return m * m;");
+    add("sum_odds_below", 1, "if (x <= 0) return 0; unsigned m = x / 2; return m * m;");
+    add("sum_multiples_below", 2, "if (x <= 0) return 0; if (y <= 0) return 0; " + tri("(x - 1) / y") + "return t * y;");
+    add("sum_multiples_to", 2, "if (x <= 0) return 0; if (y <= 0) return 0; " + tri("x / y") + "return t * y;");
+    add("pow2", 1, "if (x < 0) return 0; if (x >= 32) return 0; return 1 << x;");
+    add("pow2_minus1", 1, "if (x <= 0) return 0; if (x >= 32) return -1; unsigned u = 1; return (u << x) - 1;");
     return c;
 }
 

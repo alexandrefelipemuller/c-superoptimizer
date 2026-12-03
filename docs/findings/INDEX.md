@@ -390,3 +390,4 @@ Generated from the headers of `FINDINGS.md` as it stood at commit `5706b0c` (tag
 | 214. Held-out for the 213 move: MiBench/TACLeBench bitcount, Kernighan only; whole-program ceiling 2.7x over the port | 11_sections_121-125.md | 3755 |
 | 215. Recipes and --cflags: 25 vs 16 functions gain, 0 worse; native-flag winners never lose by call | 11_sections_121-125.md | 3772 |
 | 216. Larger recipe catalog: held-out matches 2 -> 10/52, no speed gain on them | 11_sections_121-125.md | 3795 |
+| 217. Table/closed-form recipes match nothing: targets use 64-bit long, import is the limit | 11_sections_121-125.md | 3803 |
