@@ -388,3 +388,4 @@ Generated from the headers of `FINDINGS.md` as it stood at commit `5706b0c` (tag
 | 212. Rosetta Code: 151/5,377 import; hidden array writes rejected, timed-out exhaustive check refutes; A/B idiom moves no effect on 81 functions | 11_sections_121-125.md | 3715 |
 | 213. SWAR idiom move extended to while (x) and Kernighan loops: Rosetta count_bits 1.64x -> 12.4x (development functions, no held-out) | 11_sections_121-125.md | 3738 |
 | 214. Held-out for the 213 move: MiBench/TACLeBench bitcount, Kernighan only; whole-program ceiling 2.7x over the port | 11_sections_121-125.md | 3755 |
+| 215. Recipes and --cflags: 25 vs 16 functions gain, 0 worse; native-flag winners never lose by call | 11_sections_121-125.md | 3772 |

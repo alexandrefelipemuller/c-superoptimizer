@@ -88,6 +88,10 @@ int main(int argc, char **argv) {
 """
 
 
+# Log 215: --opt replaces -O2 (e.g. "-O3 -march=native") for both functions and the harness.
+OPT_FLAGS = ["-O2"]
+
+
 def harness(abi, returns, params):
     if abi == "scalars":
         ps = ", ".join(f"int a{i}" for i in range(params))
@@ -183,7 +187,7 @@ def noop_source(abi, returns, params):
 def measure_inline(func, abi, returns, params, original, candidate, kept, trials, d, adapter=None):
     """Each function compiled into the timing loop's own translation unit, renamed to fn
     (log 208d: to fn_typed behind the int adapter fn, for a struct signature)."""
-    cc = ["gcc", "-O2", "-fwrapv", "-w", "-falign-functions=64", "-falign-loops=64"]
+    cc = ["gcc", *OPT_FLAGS, "-fwrapv", "-w", "-falign-functions=64", "-falign-loops=64"]
     target = "fn_typed" if adapter else "fn"
     tail = "\n" + adapter if adapter else ""
     sources = [re.sub(rf"\b{func}\b", target, open(original).read()) + tail,
@@ -307,7 +311,7 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
         f.write(harness(abi, returns, params))
     # Code placement alone moved the same loop by ~25% (log 188): align
     # functions and loops, and measure with both link orders.
-    cc = ["gcc", "-O2", "-fwrapv", "-w", "-falign-functions=64", "-falign-loops=64"]
+    cc = ["gcc", *OPT_FLAGS, "-fwrapv", "-w", "-falign-functions=64", "-falign-loops=64"]
     objs = []
     for src, new in ((original, "ref_fn"), (candidate, "cand_fn")):
         obj = os.path.join(d, new + ".o")
@@ -357,7 +361,9 @@ def main():
     ap.add_argument("--inline", action="store_true",
                     help="compile each function into the timing loop's translation unit (gcc may inline it): "
                          "for functions too small to time through a call; no correctness check in this mode")
+    ap.add_argument("--opt", default="-O2", help="optimization flags for gcc, e.g. --opt='-O3 -march=native'")
     a = ap.parse_args()
+    OPT_FLAGS[:] = a.opt.split()
     r = measure(a.original, a.candidate, a.algosearch, a.inputs, min(a.trials, 63), a.seed, a.workdir, a.inline,
                 inputs_file=a.inputs_file)
     print(f"{r['func']}\tref_ns {r['ref_ns']:.2f}\tcand_ns {r['cand_ns']:.2f}\tspeedup {r['speedup']:.3f}"

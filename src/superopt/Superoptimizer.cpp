@@ -1,5 +1,7 @@
 #include "superopt/Superoptimizer.hpp"
 
+#include "superopt/Recipes.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <climits>
@@ -1118,6 +1120,11 @@ Superoptimizer::Superoptimizer(const ReferenceProblem& problem, SuperoptConfig c
     if (!config_.userWorkload.empty() && userWorkload_.empty())
         throw CImportError("--workload: the reference fails or times out on every input");
 
+    // E.g. a reference that reads arr[n]: undefined on every input. (Log 215:
+    // run() used to dereference an empty list.)
+    if (tests_.empty())
+        throw CImportError("the reference fails or times out on every test input (out-of-bounds access?)");
+
     // Workload for the cost: realistic sizes, not the small test levels (or
     // an even sample of the user's workload).
     Random rng(config_.seed ^ 0x51ed270b27f0a3c5ULL);
@@ -1400,13 +1407,13 @@ SuperoptResult Superoptimizer::run() {
         }
         result.timingContext = byteType.empty() ? "int" : byteType == "unsigned char" ? "uchar" : "schar";
         timer = std::make_unique<CompiledTimer>(config_.originalSource, abi, timing, config_.workDir, byteType,
-                                                config_.programTimer);
+                                                config_.programTimer, config_.cflags);
         confirmTimer = std::make_unique<CompiledTimer>(config_.originalSource, abi, confirm, config_.workDir + "/confirm",
-                                                       byteType, config_.programTimer);
+                                                       byteType, config_.programTimer, config_.cflags);
         if (config_.crossContextConfirm && !byteEligible.empty())
             altConfirmTimer = std::make_unique<CompiledTimer>(config_.originalSource, abi, confirm,
                                                               config_.workDir + "/confirm_alt",
-                                                              byteType.empty() ? byteEligible : "");
+                                                              byteType.empty() ? byteEligible : "", "", config_.cflags);
         // Noise: the original against itself, on both input sets.
         double spread = 0;
         auto selfControl = [&](CompiledTimer& tm) {
@@ -1492,6 +1499,63 @@ SuperoptResult Superoptimizer::run() {
         std::vector<size_t> picks{cands[static_cast<size_t>(rng.uniformInt(0, static_cast<int>(cands.size()) - 1))]};
         timePicks(pool, picks);
     };
+
+    // Log 215: known programs first, matched by behaviour, then every idiom
+    // rewrite of the reference. All of them are timed, outside timeFraction.
+    if (config_.recipes) {
+        std::vector<Candidate> pool;
+        std::vector<std::string> names;
+        auto propose = [&](const std::string& name, Program p) {
+            Candidate c;
+            c.program = std::move(p);
+            c.key = printStmt(*c.program);
+            if (!seen.insert(c.key).second) return;
+            c.size = c.program->size();
+            ++result.evaluated;
+            if (failures(*c.program, 0) != 0 || counterexample(*c.program)) return;
+            c.cost = cost(*c.program);
+            if (c.cost < 0) return;
+            c.idiom = true;  // exempt from the size cap
+            ++result.correct;
+            result.recipesMatched.push_back(name);
+            names.push_back(name);
+            pool.push_back(std::move(c));
+        };
+        // A function of `x & (2^k - 1)`: the masks are the reference's constants.
+        std::set<long long> refConsts;
+        collectConsts(problem_.referenceProgram(), refConsts);
+        for (auto& r : recipesFor(abi)) {
+            if (r.numVars > numVars) continue;
+            if (abi.params.size() == 1)
+                for (long long m : refConsts)
+                    if (m >= 7 && m < INT_MAX && (m & (m + 1)) == 0) {
+                        Program p = r.program->clone();
+                        p->body.insert(p->body.begin(),
+                                       makeAssignArray(makeIntConst(0), makeBinOp(ExprKind::BitAnd,
+                                                       makeArrayAccess(makeIntConst(0)), makeIntConst(static_cast<int>(m)))));
+                        propose(r.name + "_mask" + std::to_string(m), std::move(p));
+                    }
+            propose(r.name, std::move(r.program));
+        }
+        for (int move = 7; move <= 11; ++move)
+            for (uint64_t k = 0; k < 8; ++k)
+                if (Program p = applyAlgorithmicMove(problem_.referenceProgram(), move, numVars, arity,
+                                                     config_.seed + k, abi.returnsValue))
+                    propose("idiom" + std::to_string(move), std::move(p));
+        if (timer && !pool.empty()) {
+            std::vector<size_t> all(pool.size());
+            for (size_t i = 0; i < all.size(); ++i) all[i] = i;
+            timePicks(pool, all);
+            result.timingSeconds = 0;
+            for (size_t i = 0; i < pool.size() && !timed.empty(); ++i)
+                if (pool[i].key == timed[0].key) result.recipeFastest = names[i];
+        }
+        for (auto& c : pool) beam.push_back(std::move(c));
+        std::sort(beam.begin(), beam.end(), [](const Candidate& a, const Candidate& b) {
+            return a.cost != b.cost ? a.cost < b.cost : a.size < b.size;
+        });
+        bestCost = std::min(bestCost, beam.front().cost);
+    }
 
     while (elapsed() < config_.wallSeconds) {
         std::vector<const Candidate*> parents;

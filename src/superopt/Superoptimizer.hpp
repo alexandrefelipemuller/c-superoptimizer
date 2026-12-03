@@ -68,10 +68,17 @@ struct SuperoptConfig {
     // division -> / and %, counted sum -> Gauss, bit-serial popcount / parity /
     // reversal -> SWAR, doubling loop -> bit smear). Opt-in (`--idiom-moves`).
     bool idiomMoves = false;
+    // Log 215: propose the catalog of known programs (Recipes.hpp) and every
+    // idiom rewrite of the reference before searching; those that agree with
+    // it on the tests join the beam and are timed. Opt-in (`--recipes`).
+    bool recipes = false;
     // Log 206: time candidates inside their program with this command
     // (scripts/program_timer.py SPEC): `CMD CANDIDATE.c TRIALS` prints
     // `REF CAND SPEEDUP`. Empty: the in-loop harness.
     std::string programTimer;
+    // Log 215: the user's optimization flags for the in-loop timing. A gain at
+    // -O2 can be a loss at -O3 -march=native, where gcc knows more idioms.
+    std::string cflags = "-O2";
 };
 
 struct SuperoptResult {
@@ -107,6 +114,8 @@ struct SuperoptResult {
     int exhaustiveRejected = 0;  // timed winners refuted by the exhaustive check
     int fuzzRejected = 0;        // timed array winners refuted by the mutation fuzz (log 199c)
     long idiomCorrect = 0;       // correct candidates made by an idiom rewrite (log 208)
+    std::vector<std::string> recipesMatched;  // catalog recipes and idiom rewrites that passed the counterexample search
+    std::string recipeFastest;                // the fastest of them in the in-loop timing (log 215)
     int crossContextRejected = 0;      // winners below the threshold in the other context (log 202)
     double crossContextSelfControl = 0;  // the original against itself there (0: not used)
     double crossContextSpeedup = 0;      // the returned winner's speedup there (0: not used)

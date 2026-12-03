@@ -97,6 +97,8 @@ Useful flags:
 | `--seed N` | random seed |
 | `--time-top K` | compile and time the best K candidates inside the loop (recommended: 4) |
 | `--idiom-moves` | enable the rewrite moves: subtractive loop → `/` and `%`, Gauss sum, SWAR bit loops, bit smear, nested O(n²) array loop → O(n) |
+| `--recipes` | try a catalog of known rewrites (popcount, ctz, digit count/sum, primality, leap year, gcd, ...) matched by behaviour before the search; winners are still timed and checked |
+| `--cflags FLAGS` | compiler flags for in-loop timing (default `-O2`; e.g. `"-O3 -march=native"`); equivalence checks stay at `-O2 -fwrapv` |
 | `--workload FILE` | time candidates on your own inputs instead of random ones |
 | `--program-timer CMD` | time candidates inside your program |
 | `--verbose` | print search progress |

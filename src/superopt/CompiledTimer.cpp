@@ -134,9 +134,13 @@ std::string callFor(const CFunctionAbi& abi, const std::string& fn, const std::s
 }  // namespace
 
 CompiledTimer::CompiledTimer(std::string originalSource, CFunctionAbi abi, std::vector<std::vector<int>> workload,
-                             std::string workDir, std::string byteType, std::string programTimer)
+                             std::string workDir, std::string byteType, std::string programTimer,
+                             std::string cflags)
     : originalSource_(std::move(originalSource)), abi_(std::move(abi)), workDir_(std::move(workDir)),
-      byteType_(std::move(byteType)), programTimer_(std::move(programTimer)) {
+      byteType_(std::move(byteType)), programTimer_(std::move(programTimer)), cflags_(std::move(cflags)) {
+    // The flags reach a shell command.
+    if (cflags_.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -=_+.,") != std::string::npos)
+        throw CImportError("--cflags: only letters, digits, spaces and -=_+., are allowed");
     if (!byteType_.empty() && (abi_.kind != CFunctionAbi::Kind::Scalars || abi_.params.size() != 1))
         throw CImportError("byte timing context needs a unary scalar function");
     if (std::system(("mkdir -p '" + workDir_ + "'").c_str()) != 0)
@@ -257,7 +261,7 @@ CompiledTimer::Timing CompiledTimer::time(const std::string& candidateSource, in
     {
         std::ofstream(base + ".c") << src;
     }
-    std::string cc = "gcc -O2 -fwrapv -w -falign-functions=64 -falign-loops=64 '" + base + ".c' -o '" + base +
+    std::string cc = "gcc " + cflags_ + " -fwrapv -w -falign-functions=64 -falign-loops=64 '" + base + ".c' -o '" + base +
                      "' 2> '" + base + ".err'";
     if (std::system(cc.c_str()) != 0) {
         std::ifstream err(base + ".err");
@@ -306,13 +310,16 @@ CompiledTimer::Exhaustive CompiledTimer::exhaustive(const std::string& candidate
                       "    fflush(stdout);\n}\n"
                       "static void onAlarm_(int s) { (void)s; report_(); _exit(3); }\n"
                       "static void check_(int y) {\n"
-                      "    if (ref_fn(y) != cand_fn(y)) { if (bad_ < " + cap + ") list_[bad_] = y; bad_ = bad_ + 1; }\n}\n"
+                      "    if (ref_fn(y) != cand_fn(y)) {\n"
+                      "        _Pragma(\"omp critical\")\n"
+                      "        { if (bad_ < " + cap + ") list_[bad_] = y; bad_ = bad_ + 1; }\n    }\n}\n"
                       "int main(void) {\n"
                       "    signal(SIGALRM, onAlarm_); alarm(" + std::to_string(std::max(1, timeoutSeconds - 2)) + ");\n"
                       "    clock_t end = clock() + 2 * CLOCKS_PER_SEC;\n"
                       "    for (unsigned k = 0; (k & 63) != 0 || clock() < end; k++) check_((int)(k * 2654435761u));\n"
                       "    if (bad_ > " + cap + ") { report_(); return 3; }\n"
                       "    bad_ = 0;\n"
+                      "    #pragma omp parallel for schedule(dynamic, 65536)\n"
                       "    for (long long y = -2147483648LL; y <= 2147483647LL; y++) check_((int)y);\n"
                       "    report_();\n"
                       "    return 0;\n}\n";
@@ -320,7 +327,7 @@ CompiledTimer::Exhaustive CompiledTimer::exhaustive(const std::string& candidate
     {
         std::ofstream(base + ".c") << src;
     }
-    std::string cc = "gcc -O2 -fwrapv -w '" + base + ".c' -o '" + base + "' 2> '" + base + ".err'";
+    std::string cc = "gcc -O2 -fwrapv -fopenmp -w '" + base + ".c' -o '" + base + "' 2> '" + base + ".err'";
     if (std::system(cc.c_str()) != 0) {
         x.error = "gcc failed";
         return x;
@@ -338,6 +345,7 @@ CompiledTimer::Exhaustive CompiledTimer::exhaustive(const std::string& candidate
                 }
                 x.bad.push_back(v);
             }
+            std::sort(x.bad.begin(), x.bad.end());  // the threads report in any order
             if (!x.bad.empty()) x.firstBad = x.bad[0];
         }
         if (pclose(p) != 0) x.complete = false;
