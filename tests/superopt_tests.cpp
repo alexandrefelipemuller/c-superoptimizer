@@ -460,6 +460,10 @@ TEST(superopt_recipes_match_by_behaviour_whatever_the_loop_shape) {
     CHECK(has(matched("int f(int n) { int s = 0; for (int i = 1; i <= n; i++) s += i * i; return s; }"), "sum_squares_to"));
     CHECK(has(matched("int f(int n) { if (n < 2) return 0; for (int i = 2; i < n; i++) if (n % i == 0) return 0; return 1; }"),
               "is_prime"));
+    CHECK(has(matched("int f(int n) { int r = 0; while (n > 0) { r = r * 10 + n % 10; n /= 10; } return r; }"),
+              "reverse_digits"));
+    CHECK(has(matched("int f(int a, int b) { return a > b ? a : b; }"), "max"));
+    CHECK(has(matched("int f(int n) { int r = 1; for (int i = 2; i <= n; i++) r *= i; return r; }"), "factorial"));
     // One wrong answer (at 77) keeps a function from matching.
     CHECK(!has(matched("int f(int x) { int n = 0; if (x == 77) return 9; while (x) { n++; x = x & (x - 1); } return n; }"),
                "popcount"));

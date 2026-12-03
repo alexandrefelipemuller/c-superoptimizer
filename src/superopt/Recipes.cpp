@@ -137,6 +137,51 @@ std::vector<Text> catalog() {
     add("sum_range", 2, range + "{ int m = x + (int)((n - 1) / 2); return m * n; } return (n / 2) * s;");
     add("multiply", 2, "return x * y;");
     add("multiply_nonneg", 2, "if (y <= 0) return 0; return x * y;");
+    // Added in log 216: everyday arithmetic, more digit and bit idioms.
+    add("abs", 1, "if (x < 0) return 0 - x; return x;");
+    add("sign", 1, "return (x > 0) - (x < 0);");
+    add("is_even", 1, "return (x & 1) == 0;");
+    add("is_odd", 1, "return (x & 1) != 0;");
+    add("twice", 1, "return x + x;");
+    add("square", 1, "return x * x;");
+    add("cube", 1, "return x * x * x;");
+    add("identity", 1, "return x;");
+    add("gray_encode", 1, U + "return u ^ (u >> 1);");
+    add("gray_encode_signed", 1, "return x ^ (x >> 1);");
+    add("is_square", 1,
+        "if (x < 0) return 0; unsigned u = x; unsigned r = 0; unsigned b = 1073741824; unsigned v = u;"
+        "while (b > v) b = b >> 2; while (b != 0) { unsigned t = r + b; r = r >> 1;"
+        "if (v >= t) { v = v - t; r = r + b; } b = b >> 2; } return r * r == u;");
+    // Decimal reversal and palindromes (of x >= 0; the product wraps like the loop's).
+    const std::string revU = "unsigned r = 0; while (u >= 100) { unsigned q = u / 100; unsigned d = u - q * 100; u = q;"
+                             "unsigned t = d / 10; r = r * 100 + (d - t * 10) * 10 + t; } if (u >= 10) { unsigned t = u / 10;"
+                             "r = r * 100 + (u - t * 10) * 10 + t; } else r = r * 10 + u;";
+    add("reverse_digits", 1, "if (x <= 0) return 0;" + U + revU + "return r;");
+    add("is_palindrome_number", 1, "if (x < 0) return 0;" + U + "unsigned o = u;" + revU + "return r == o;");
+    const std::string prodOfU = "unsigned p = 1; while (u >= 10) { unsigned q = u / 10; p = p * (u - q * 10); u = q; } p = p * u;";
+    add("digit_product", 1, "if (x < 0) return 0;" + U + prodOfU + "return p;");
+    add("digit_square_sum", 1,
+        "if (x < 0) return 0;" + U + "int s = 0; while (u >= 10) { unsigned q = u / 10; unsigned d = u - q * 10; u = q; s = s + d * d; }"
+        "return s + u * u;");
+    // n! wraps to 0 from 34 on; a negative or zero n gives 1.
+    add("factorial", 1, "if (x >= 34) return 0; int r = 1; for (int i = 2; i <= x; i++) r = r * i; return r;");
+    add("lpd", 1,
+        "if (x < 2) return 1; int n = x; if ((n & 1) == 0) return n / 2; for (int d = 3; d <= n / d; d += 2) if (n % d == 0) return n / d;"
+        "return 1;");
+    // Two arguments.
+    add("min", 2, "if (x < y) return x; return y;");
+    add("max", 2, "if (x > y) return x; return y;");
+    add("add", 2, "return x + y;");
+    add("sub", 2, "return x - y;");
+    add("xor", 2, "return x ^ y;");
+    add("lcm", 2, "if (x == 0) return 0; if (y == 0) return 0; int a = x; int b = y; while (b != 0) { int t = a % b; a = b; b = t; }"
+                  "return (x / a) * y;");
+    add("rotl", 2, "unsigned u = x; unsigned s = y & 31; return (u << s) | (u >> ((32 - s) & 31));");
+    add("rotr", 2, "unsigned u = x; unsigned s = y & 31; return (u >> s) | (u << ((32 - s) & 31));");
+    add("bit_test", 2, "unsigned u = x; return (u >> (y & 31)) & 1;");
+    add("binomial", 2,
+        "if (y < 0) return 0; if (y > x) return 0; int k = y; if (k > x - k) k = x - k; int r = 1;"
+        "for (int i = 1; i <= k; i++) r = r * (x - k + i) / i; return r;");
     return c;
 }
 
