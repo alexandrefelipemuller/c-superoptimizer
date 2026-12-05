@@ -549,3 +549,30 @@ TEST(c_import_models_64_bit_lengths_in_32_bits_and_says_so) {
     CHECK(rejects("void f(unsigned char *p, int n) { p[0] = 1; }"));                      // byte write-back
     CHECK(rejects("int f(const unsigned char *p, int n) { const int *q = 0; return n; }"));  // other element type
 }
+
+// Log 218: `_Bool` / `bool` convert any value to 0 or 1; `true` and `false` are 1 and 0.
+TEST(c_import_bool_converts_to_zero_or_one) {
+    struct Case {
+        const char* src;
+        std::function<int(int, int)> native;
+    };
+    std::vector<Case> cases = {
+        {"_Bool f(int x, int y) { return x & y; }", [](int x, int y) { return int(static_cast<bool>(x & y)); }},
+        {"int f(bool a, int y) { bool b = y; b += 1; return a + b * 2; }",
+         [](int x, int y) { bool a = x, b = y; b = b + 1; return int(a) + int(b) * 2; }},
+        {"bool f(int x, int y) { bool seen = false; for (int i = 0; i < 4; i++) if ((x >> i) & 1) seen = true; "
+         "return seen && (bool)(y & 256); }",
+         [](int x, int y) { return int((x & 15) != 0 && (y & 256) != 0); }},
+        {"int f(int x, int y) { int true = x; return true + y; }", [](int x, int y) { return int(unsigned(x) + unsigned(y)); }},
+    };
+    for (const auto& c : cases) {
+        CImport imp = importCFunction(c.src);
+        for (int x : scalarValues)
+            for (int y : scalarValues) {
+                bool ok = false;
+                auto r = runImport(imp, {x, y}, ok);
+                CHECK(ok && r.size() == 1 && r[0] == c.native(x, y));
+            }
+    }
+    CHECK(rejects("int f(_Bool *a, int n) { return a[0]; }"));
+}

@@ -391,3 +391,4 @@ Generated from the headers of `FINDINGS.md` as it stood at commit `5706b0c` (tag
 | 215. Recipes and --cflags: 25 vs 16 functions gain, 0 worse; native-flag winners never lose by call | 11_sections_121-125.md | 3772 |
 | 216. Larger recipe catalog: held-out matches 2 -> 10/52, no speed gain on them | 11_sections_121-125.md | 3795 |
 | 217. Table/closed-form recipes match nothing: targets use 64-bit long, import is the limit | 11_sections_121-125.md | 3803 |
+| 218. Rosetta A/B with recipes (12 -> 23 robust gains, 0 worse); _Bool import (+28 Rosetta, +6 TheAlgorithms) | 11_sections_121-125.md | 3809 |
