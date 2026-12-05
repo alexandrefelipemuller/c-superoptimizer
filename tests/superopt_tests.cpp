@@ -15,6 +15,7 @@
 #include "search/Benchmark.hpp"
 #include "superopt/CFrontend.hpp"
 #include "superopt/CompiledTimer.hpp"
+#include "superopt/Recipes.hpp"
 #include "superopt/Superoptimizer.hpp"
 #include "test_framework.hpp"
 
@@ -229,6 +230,20 @@ TEST(compiled_exhaustive_check_finds_a_single_wrong_argument) {
     CHECK_EQ(ux.mismatches, 0LL);
 }
 
+TEST(compiled_exhaustive_check_that_times_out_still_reports_mismatches) {
+    std::string slow = "int f(int x) { int c = 0; for (int i = 0; i < 2000; i++) c = c * 31 + (x ^ i); return c; }\n";
+    CompiledTimer timer(slow, importCFunction(slow).abi, {{1}, {2}}, "/tmp/algosearch_exhaustive_test");
+    CompiledTimer::Exhaustive off = timer.exhaustive(
+        "int f(int x) { int c = 0; for (int i = 0; i < 2000; i++) c = c * 31 + (x ^ i);"
+        " return x < -2000000000 ? 0 : c; }\n", 5);
+    CHECK(!off.complete);
+    CHECK(off.mismatches > 0);
+    CHECK(!off.bad.empty() && off.bad[0] < -2000000000);
+    CompiledTimer::Exhaustive same = timer.exhaustive(slow, 5);
+    CHECK(!same.complete);
+    CHECK_EQ(same.mismatches, 0LL);
+}
+
 TEST(superopt_user_workload_keeps_in_domain_inputs_as_tests) {
     auto make = [] {
         return ReferenceProblem(importCFunction("int f(int m, int k) { return 30 + ((0xad5 >> (m - 1)) & 1) + k; }"), 5,
@@ -356,6 +371,31 @@ TEST(superopt_idiom_moves_rewrite_the_planted_dev_shapes_exactly) {
     CHECK(idiomMovesThatApply(d + "p_next_pow2.c") == std::vector<int>{10});
 }
 
+TEST(superopt_idiom_swar_move_handles_while_nonzero_bit_loops) {
+    auto check = [](const std::string& src, bool applies) {
+        CImport imp = importCFunction(src);
+        int vars = imp.abi.numVars + 2;
+        Program m = applyAlgorithmicMove(*imp.program, 9, vars, 1, 1);
+        CHECK_EQ(m != nullptr, applies);
+        if (!m) return;
+        std::vector<std::vector<int>> inputs = {{0}, {1}, {2}, {-1}, {INT_MIN}, {INT_MAX}, {0x55555555}};
+        Random r(5);
+        for (int k = 0; k < 500; ++k) inputs.push_back({static_cast<int>(r.engine()())});
+        // a negative x under an arithmetic shift never terminates: outside the domain
+        if (src.find("int x") != std::string::npos && src.find("unsigned") == std::string::npos)
+            for (auto& in : inputs) in[0] &= INT_MAX;
+        CHECK(sameBehaviour(*imp.program, *m, inputs, vars));
+    };
+    check("int f(unsigned x) { int c = 0; while (x) { c += x & 1; x >>= 1; } return c; }", true);
+    check("int f(int x) { int c = 3; while (x != 0) { c += x & 1; x >>= 1; } return c; }", true);
+    check("int f(unsigned x) { int p = 0; while (x) { p ^= x & 1; x >>= 1; } return p; }", true);
+    check("int f(int x) { unsigned c = 0; while (x) { c++; x &= x - 1; } return c; }", true);
+    check("int f(unsigned x) { int p = 0; while (x) { x &= x - 1; p ^= 1; } return p; }", true);
+    check("int f(unsigned x) { int c = 0; while (x) { x >>= 1; c += x & 1; } return c; }", false);
+    check("int f(unsigned x) { int c = 0; while (x) { c += x & 1; x >>= 2; } return c; }", false);
+    check("int f(unsigned x) { int c = 0; while (x) { c++; x >>= 1; } return c; }", false);
+}
+
 TEST(superopt_idiom_moves_never_change_behaviour_on_held_out_samples) {
     for (const char* s : {"h_popcount_xshift", "h_popcount16", "h_parity8", "h_reverse16", "h_div10_sub",
                           "h_sum_below", "h_prev_pow2", "h_ilog2", "h_sum_squares"}) {
@@ -397,4 +437,68 @@ TEST(superopt_nested_move_makes_quadratic_array_loops_linear) {
         }
         CHECK(sameBehaviour(*imp.program, *m, inputs, vars));
     }
+}
+
+TEST(superopt_recipes_match_by_behaviour_whatever_the_loop_shape) {
+    auto matched = [](const std::string& src) {
+        CImport imp = importCFunction(src);
+        int vars = imp.abi.numVars + 2;
+        for (const auto& r : recipesFor(imp.abi)) vars = std::max(vars, r.numVars);
+        ReferenceProblem problem(std::move(imp), vars, 1, 1'000'000);
+        SuperoptConfig cfg;
+        cfg.recipes = true;
+        cfg.wallSeconds = 0;
+        return Superoptimizer(problem, cfg).run().recipesMatched;
+    };
+    auto has = [](const std::vector<std::string>& v, const std::string& n) {
+        return std::find(v.begin(), v.end(), n) != v.end();
+    };
+    CHECK(has(matched("int f(int x) { int n = 0; if (x) do { n++; x = x & (x - 1); } while (x != 0); return n; }"), "popcount"));
+    CHECK(has(matched("int f(int x) { int i, n = 0; for (i = 0; x && i < 32; ++i, x >>= 1) n += x & 1; return n; }"),
+              "popcount"));
+    CHECK(has(matched("int f(int n) { int s = 0; for (int i = 1; i <= n; i++) s += i; return s; }"), "sum_to"));
+    CHECK(has(matched("int f(int n) { int s = 0; for (int i = 1; i <= n; i++) s += i * i; return s; }"), "sum_squares_to"));
+    CHECK(has(matched("int f(int n) { if (n < 2) return 0; for (int i = 2; i < n; i++) if (n % i == 0) return 0; return 1; }"),
+              "is_prime"));
+    CHECK(has(matched("int f(int n) { int r = 0; while (n > 0) { r = r * 10 + n % 10; n /= 10; } return r; }"),
+              "reverse_digits"));
+    CHECK(has(matched("int f(int a, int b) { return a > b ? a : b; }"), "max"));
+    CHECK(has(matched("int f(int n) { int r = 1; for (int i = 2; i <= n; i++) r *= i; return r; }"), "factorial"));
+    CHECK(has(matched("int f(int n) { int a = 0, b = 1; for (int i = 0; i < n; i++) { int t = a + b; a = b; b = t; } return a; }"),
+              "fibonacci"));
+    CHECK(has(matched("int f(int n) { if (n < 2) return 0; int s = 1; for (int d = 2; d < n; d++) if (n % d == 0) s += d; return s == n; }"),
+              "is_perfect"));
+    CHECK(has(matched("int f(int n) { int s = 0; for (int i = 1; i < n; i++) if (i % 3 == 0 || i % 5 == 0) s += i; return s; }"),
+              "sum_mult35_below"));
+    CHECK(has(matched("int f(int n) { int s = 0; for (int i = 0; i < n; i++) s = s * 2 + 1; return s; }"), "pow2_minus1"));
+    // One wrong answer (at 77) keeps a function from matching.
+    CHECK(!has(matched("int f(int x) { int n = 0; if (x == 77) return 9; while (x) { n++; x = x & (x - 1); } return n; }"),
+               "popcount"));
+}
+
+TEST(superopt_rejects_a_reference_with_no_valid_test_input) {
+    ReferenceProblem problem(
+        importCFunction("int f(int *a, int n) { int k = 0; for (int i = 0; i <= n; i++) if (a[i] == 1) k++; return k; }"),
+        6, 1, 1'000'000);
+    bool threw = false;
+    try {
+        Superoptimizer opt(problem, SuperoptConfig());
+    } catch (const CImportError&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+TEST(compiled_timer_uses_the_given_flags_and_rejects_shell_characters) {
+    std::string f = "int f(int x) {\n#ifdef __AVX2__\n return x;\n#else\n return x + 1;\n#endif\n}\n";
+    CFunctionAbi abi = importCFunction("int f(int x) { return x; }").abi;
+    CHECK(CompiledTimer(f, abi, {{1}, {2}}, "/tmp/algosearch_cflags_test", "", "", "-O3 -mavx2").time(f).ok);
+    CHECK(!CompiledTimer(f, abi, {{1}, {2}}, "/tmp/algosearch_cflags_test", "", "", "-fno-such-flag").time(f).ok);
+    bool threw = false;
+    try {
+        CompiledTimer(f, abi, {{1}}, "/tmp/algosearch_cflags_test", "", "", "-O2; true");
+    } catch (const CImportError&) {
+        threw = true;
+    }
+    CHECK(threw);
 }

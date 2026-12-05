@@ -68,6 +68,18 @@ de-optimized functions, by 1.3x to 14.7x (`tests/c_samples_deopt/`). On
 functions taken from musl and Lua, idiom moves changed almost nothing: 1
 seed pair got better and 3 got worse out of 63.
 
+### Recipes on third-party code (Rosetta Code)
+
+`--recipes` tries a catalog of known rewrites (popcount, ctz, integer square
+root, primality to the square root, digit counts, leap year, ...) before the
+search. On 81 Rosetta Code functions (seeds 10–12, 30 s each), the functions
+faster by at least 1.1x in every seed, timed in the loop, by call and inlined,
+went from 12 without recipes to 23 with them, and none got slower. The largest
+gains by call: `issquare` 105x (a `i*i < p` loop replaced by a bitwise square
+root), `count_bits` 36x (proved on all 2³² inputs), `is_vile` 6.5x. Recipes
+help when they replace a loop with a closed form or a bit trick; trivial
+recipes such as `min`/`max` match often and gain nothing (log 216).
+
 ## Build
 
 You need Linux on x86-64, gcc, make, and Python 3. Timing uses `rdtsc`.
@@ -97,6 +109,8 @@ Useful flags:
 | `--seed N` | random seed |
 | `--time-top K` | compile and time the best K candidates inside the loop (recommended: 4) |
 | `--idiom-moves` | enable the rewrite moves: subtractive loop → `/` and `%`, Gauss sum, SWAR bit loops, bit smear, nested O(n²) array loop → O(n) |
+| `--recipes` | try a catalog of known rewrites (popcount, ctz, digit count/sum, primality, leap year, gcd, ...) matched by behaviour before the search; winners are still timed and checked |
+| `--cflags FLAGS` | compiler flags for in-loop timing (default `-O2`; e.g. `"-O3 -march=native"`); equivalence checks stay at `-O2 -fwrapv` |
 | `--workload FILE` | time candidates on your own inputs instead of random ones |
 | `--program-timer CMD` | time candidates inside your program |
 | `--verbose` | print search progress |
@@ -127,8 +141,8 @@ candidates to review, not as verified rewrites.
 
 ## Supported C subset
 
-- One function that takes an `int`/`unsigned`/`char`/`short` scalar, or
-  `int *a, int n`.
+- One function that takes `int`/`unsigned`/`char`/`short`/`_Bool` scalars, or
+  `int *a, int n`. `bool`/`_Bool` values are 0 or 1, as in C.
 - Loops (`for`, `while`, `do`), `if`/`else`, `break`, `continue`, and integer
   arithmetic with C semantics (`gcc -fwrapv`, 32-bit `int`).
 - Constant `#define`, `INT_MAX`/`INT_MIN`, char literals, and small inlined
@@ -141,20 +155,39 @@ candidates to review, not as verified rewrites.
 ## Limitations
 
 - **Coverage of real code is small.** Only 0.13–1% of functions in real code
-  bases import. The main blockers are typedef'd types, `#if` blocks, and
-  structs with pointer fields.
+  bases import (Rosetta Code: 179 of 5,377). The main blockers are 64-bit
+  `long` parameters, `double`, string literals (mostly `printf`), array
+  parameters other than `int *a, int n`, and calls to functions in other files.
 - **Platform:** gcc on x86-64 only.
 - **No end-to-end gain yet.** Gains on isolated functions or regions spliced
   into SQLite and libpng did not speed up the whole program, and winners
   found per region did not compose.
 - **Equivalence relies on testing**, except for unary functions.
 
+## Next steps
+
+1. **64-bit scalar parameters.** The most common blocker after `bool`
+   (about 200 Rosetta functions, 44 in TheAlgorithms). Functions that the
+   table and closed-form recipes target (perfect numbers, Fibonacci, sums)
+   exist in the held-out code but take `long` (log 217). Needs real 64-bit
+   semantics: the current `wide32` mode is valid only while values fit in
+   32 bits.
+2. **Search the 34 functions `bool` support unlocked** (log 218), with and
+   without recipes.
+3. **Recipes for array functions**: sort, sum, max, search, `isSorted`. Only
+   scalar functions use the catalog today.
+4. **Recipes inside a loop or region**, not only for the whole function.
+5. **Fix the cases that fail in both arms**: `bitcount32`'s timing harness
+   does not compile, and divisor counters and `josephus` time out.
+6. **Confirm by call with the user's flags.** In-loop timing at
+   `-O3 -march=native` overstated a 1.0x gain as 1.41x (log 215).
+
 ## Documentation
 
 - [`docs/superopt.md`](docs/superopt.md) describes the design: semantics, the
   front end, the emitter, the search, timing, and the equivalence levels.
 - `docs/findings/` and `FINDINGS.md` hold the full experiment log
-  (sections 186–208), including negative results.
+  (sections 186–218), including negative results.
 - [`docs/ALGOSEARCH_README.md`](docs/ALGOSEARCH_README.md) describes the
   underlying search framework.
 

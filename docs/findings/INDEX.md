@@ -385,3 +385,10 @@ Generated from the headers of `FINDINGS.md` as it stood at commit `5706b0c` (tag
 | 209. gcc -E preprocessing slicer (scripts/c_preprocess.py), integer typedefs in the lexer; census 13 -> 37 of 7,007 on 5 bases | 11_sections_121-125.md | 3675 |
 | 210. What-if census (all lifts 37 -> 71, 1.01%); byte/short arrays and wide32 (64-bit in 32 bits, compiled gate refuses 3); array fuzz from generated seeds; census 37 -> 45 | 11_sections_121-125.md | 3679 |
 | 211. Battery on 45 real functions: 126 winners equivalent; c_speedup gross ratio; gains by context (28 call+inline, 21 inline only); key_type_is_raw_bytes is an LCP stall | 11_sections_121-125.md | 3693 |
+| 212. Rosetta Code: 151/5,377 import; hidden array writes rejected, timed-out exhaustive check refutes; A/B idiom moves no effect on 81 functions | 11_sections_121-125.md | 3715 |
+| 213. SWAR idiom move extended to while (x) and Kernighan loops: Rosetta count_bits 1.64x -> 12.4x (development functions, no held-out) | 11_sections_121-125.md | 3738 |
+| 214. Held-out for the 213 move: MiBench/TACLeBench bitcount, Kernighan only; whole-program ceiling 2.7x over the port | 11_sections_121-125.md | 3755 |
+| 215. Recipes and --cflags: 25 vs 16 functions gain, 0 worse; native-flag winners never lose by call | 11_sections_121-125.md | 3772 |
+| 216. Larger recipe catalog: held-out matches 2 -> 10/52, no speed gain on them | 11_sections_121-125.md | 3795 |
+| 217. Table/closed-form recipes match nothing: targets use 64-bit long, import is the limit | 11_sections_121-125.md | 3803 |
+| 218. Rosetta A/B with recipes (12 -> 23 robust gains, 0 worse); _Bool import (+28 Rosetta, +6 TheAlgorithms) | 11_sections_121-125.md | 3809 |

@@ -93,7 +93,7 @@ std::vector<Token> dropGnuNoise(std::vector<Token> in) {
 std::vector<Token> expandIntTypedefs(const std::vector<Token>& in) {
     static const std::set<std::string> words = {"const",   "volatile", "signed",   "unsigned", "int",     "char",
                                                 "short",   "long",     "int8_t",   "uint8_t",  "int16_t", "uint16_t",
-                                                "int32_t", "uint32_t", "int64_t",  "uint64_t", "size_t"};
+                                                "int32_t", "uint32_t", "int64_t",  "uint64_t", "size_t", "_Bool",   "bool"};
     std::map<std::string, std::vector<Token>> names;
     std::vector<Token> out;
     int depth = 0;
@@ -473,7 +473,7 @@ struct Translator {
         if (isWord("const", k)) ++k;
         for (const char* w : {"int", "int32_t", "signed", "unsigned", "uint32_t", "char", "short", "uint8_t", "int8_t",
                               "uint16_t", "int16_t", "long", "size_t", "ssize_t", "uint64_t", "int64_t", "ptrdiff_t",
-                              "uintptr_t", "intptr_t"})
+                              "uintptr_t", "intptr_t", "_Bool", "bool"})
             if (isWord(w, k)) return true;
         return false;
     }
@@ -520,6 +520,8 @@ struct Translator {
             c = longType(t == "unsigned", 0);
         } else if (t == "int" && isWord("long")) {
             c = longType(false, 0);
+        } else if (t == "_Bool" || t == "bool") {
+            c = make(1, true, "_Bool");  // log 218: any value converts to x != 0
         } else if (t == "int" || t == "int32_t") {
             c = make(32, false, "int");
         } else if (t == "uint32_t") {
@@ -661,6 +663,10 @@ struct Translator {
     // the low bits, zero- or sign-extended, for narrower ones.
     static ExprPtr convert(ExprPtr x, const CType& t) {
         if (!t.narrow()) return x;
+        if (t.bits == 1) {
+            if (x->kind == ExprKind::IntConst) return makeIntConst(x->intValue != 0);
+            return makeBinOp(ExprKind::Ne, std::move(x), makeIntConst(0));
+        }
         int shift = 32 - t.bits;
         if (x->kind == ExprKind::IntConst) {
             uint32_t low = static_cast<uint32_t>(x->intValue) & ((1u << t.bits) - 1);
@@ -673,8 +679,7 @@ struct Translator {
     }
     void rejectOtherTypes() {
         if (atStructTypeAt(0)) return;  // log 208d: checked where a type is parsed
-        static const char* other[] = {"float",  "double", "_Bool",
-                                      "bool",   "struct", "union",  "enum",    "typedef",  "goto",   "switch"};
+        static const char* other[] = {"float",  "double", "struct", "union",  "enum",    "typedef",  "goto",   "switch"};
         if (peek().kind != Tok::Ident) return;
         if (otherTypedefs.count(peek().text))
             failAt(peek().line, "type '" + peek().text + "' not supported (typedef of a non-integer type)");
@@ -682,6 +687,11 @@ struct Translator {
             if (peek().text == w) failAt(peek().line, "'" + peek().text + "' not supported in this prototype");
     }
 
+    bool declared(const std::string& name) const {
+        for (const auto& s : scopes)
+            if (s.count(name)) return true;
+        return false;
+    }
     int lookup(const std::string& name, int line) const {
         for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
             auto f = it->find(name);
@@ -934,6 +944,7 @@ struct Translator {
         }
         if (e.op == "id") {
             if (ptrs.count(e.name)) failAt(e.line, "pointer '" + e.name + "' used as an integer");
+            if ((e.name == "true" || e.name == "false") && !declared(e.name)) return makeIntConst(e.name == "true");
             int v = lookup(e.name, e.line);
             isUnsigned = varType(v).promotedUnsigned();
             return makeVar(v);
@@ -1686,6 +1697,7 @@ struct Translator {
             bool pointer = eat("*");
             if (pointer && isWord("const")) ++pos;
             if (pointer && type.isUnsigned && !type.narrow()) failAt(line, "the array parameter must be int * (or a byte/short pointer)");
+            if (pointer && type.bits == 1) failAt(line, "arrays of _Bool not supported");
             if (pointer && type.wide) failAt(line, "arrays of 64-bit elements not supported");
             if (pointer && params.empty()) {
                 elemType = type;
@@ -2115,6 +2127,11 @@ std::string emitCFunction(const Stmt& program, const CFunctionAbi& abi) {
 bool emittedCopiesArray(const Stmt& program, const CFunctionAbi& abi) {
     return abi.kind == CFunctionAbi::Kind::Array && abi.returnsValue &&
            writesArrayBeyondResult(program.body, /*topLevel=*/true);
+}
+
+void rejectHiddenArrayWrites(const CImport& imp) {
+    if (emittedCopiesArray(*imp.program, imp.abi))
+        throw CImportError("a function that returns a value and also writes the array is not supported");
 }
 
 bool needsAdapter(const CFunctionAbi& abi) {

@@ -1,5 +1,6 @@
 #include "superopt/CImportTool.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <unistd.h>
 #include <iostream>
@@ -13,6 +14,7 @@
 #include "problems/ReferenceProblem.hpp"
 #include "superopt/CFrontend.hpp"
 #include "superopt/CompiledTimer.hpp"
+#include "superopt/Recipes.hpp"
 #include "superopt/Superoptimizer.hpp"
 
 namespace algosearch {
@@ -93,6 +95,7 @@ int runCImportTool(int argc, char** argv) {
             std::cout << abiAdapter(imp.abi, adapterName, adapterTarget);
             return 0;
         }
+        rejectHiddenArrayWrites(imp);
         if (!programPath.empty()) {
             // Another Mini-C program (e.g. a search result) under FILE's ABI.
             std::string text;
@@ -184,7 +187,9 @@ int runSuperoptTool(int argc, char** argv) {
         else if (a == "--reach-moves") cfg.reachMoves = true;
         else if (a == "--no-reach-moves") cfg.reachMoves = false;
         else if (a == "--idiom-moves") cfg.idiomMoves = true;
+        else if (a == "--recipes") cfg.recipes = true;
         else if (a == "--no-idiom-moves") cfg.idiomMoves = false;
+        else if (a == "--cflags") cfg.cflags = next();
         else if (a == "--program-timer") cfg.programTimer = next();
         else if (a == "--timing-context") {
             cfg.timingContext = next();
@@ -202,7 +207,7 @@ int runSuperoptTool(int argc, char** argv) {
     }
     if (file.empty()) {
         std::cerr << "usage: algosearch superopt FILE.c [--func NAME] [--seconds 30] [--beam 40] [--mutants 12] "
-                     "[--seed 1] [--max-n 10] [--num-vars N] [--out FOUND.c] [--verbose] [--time-top K] [--work-dir DIR] [--no-algorithmic-moves] [--workload INPUTS] [--timing-context int|byte] [--cross-context-confirm] [--no-reach-moves] [--idiom-moves] [--program-timer CMD]\n";
+                     "[--seed 1] [--max-n 10] [--num-vars N] [--out FOUND.c] [--verbose] [--time-top K] [--work-dir DIR] [--no-algorithmic-moves] [--workload INPUTS] [--timing-context int|byte] [--cross-context-confirm] [--no-reach-moves] [--idiom-moves] [--recipes] [--cflags FLAGS] [--program-timer CMD]\n";
         return 1;
     }
     try {
@@ -212,6 +217,7 @@ int runSuperoptTool(int argc, char** argv) {
             return 1;
         }
         CImport imp = importCFunction(source, func);
+        rejectHiddenArrayWrites(imp);
         if (!workloadPath.empty()) {
             // One input per line, as for `c-import --eval`.
             std::ifstream in(workloadPath);
@@ -237,6 +243,8 @@ int runSuperoptTool(int argc, char** argv) {
             }
         }
         int vars = numVars > 0 ? numVars : imp.abi.numVars + 2;
+        if (cfg.recipes)
+            for (const auto& r : recipesFor(imp.abi)) vars = std::max(vars, r.numVars);
         cfg.originalSource = source;
         if (cfg.workDir == SuperoptConfig().workDir) cfg.workDir += "_" + std::to_string(getpid());
         // Inputs on which the reference needs more than 1M steps are outside
@@ -282,6 +290,11 @@ int runSuperoptTool(int argc, char** argv) {
                       << r.emittedReference << "\nmeasured_speedup " << r.measuredSpeedup << "\nequivalence_level " << r.equivalence
                       << "\nexhaustive_rejected " << r.exhaustiveRejected << "\nfuzz_rejected " << r.fuzzRejected << "\nidiom_correct " << r.idiomCorrect << "\nmodel_best_cost "
                       << r.modelBestCost << "\n";
+        }
+        if (cfg.recipes) {
+            std::cout << "recipes_matched";
+            for (const auto& n : r.recipesMatched) std::cout << " " << n;
+            std::cout << "\nrecipe_fastest " << (r.recipeFastest.empty() ? "-" : r.recipeFastest) << "\n";
         }
         std::cout << "trajectory";
         for (const auto& [t, c] : r.trajectory) std::cout << " " << t << ":" << c;

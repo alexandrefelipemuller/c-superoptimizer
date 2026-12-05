@@ -22,7 +22,8 @@ public:
     // `char *` does. gcc can compile the same function differently in the two
     // contexts (log 200: 1.41x against 1.00x).
     CompiledTimer(std::string originalSource, CFunctionAbi abi, std::vector<std::vector<int>> workload,
-                  std::string workDir, std::string byteType = "", std::string programTimer = "");
+                  std::string workDir, std::string byteType = "", std::string programTimer = "",
+                  std::string cflags = "-O2");
 
     struct Timing {
         bool ok = false;           // compiled and ran
@@ -73,6 +74,7 @@ private:
     // candidate inside its program and prints `REF CAND SPEEDUP`; when set,
     // time() runs it instead of the in-loop harness.
     std::string programTimer_;
+    std::string cflags_;  // optimization flags of time() (log 215); the equivalence checks stay at -O2
     mutable int compilations_ = 0;
 };
 

@@ -79,6 +79,11 @@ std::string emitCFunction(const Stmt& program, const CFunctionAbi& abi);
 // copy is O(n) work the Mini-C cost does not see.
 bool emittedCopiesArray(const Stmt& program, const CFunctionAbi& abi);
 
+// Log 212: throws CImportError for an original that returns a value and also
+// writes its array. Only the returned value is observed and the emitted code
+// works on a copy, so its array writes would be silently lost.
+void rejectHiddenArrayWrites(const CImport& imp);
+
 // The Mini-C input array of a call is the argument list itself (Scalars) or
 // the array (Array). The call's result, read back from the final array: one
 // value, or the whole array for a void array function.
