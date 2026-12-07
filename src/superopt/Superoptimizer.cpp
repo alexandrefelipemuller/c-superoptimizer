@@ -874,7 +874,11 @@ std::vector<int> randomInput(Random& rng, const CFunctionAbi& abi, int maxLen) {
     if (abi.kind == CFunctionAbi::Kind::Scalars) {
         std::vector<int> in(abi.params.size());
         for (auto& x : in) x = rng.chance(0.3) ? rng.uniformInt(-64, 64) : rng.uniformInt(INT_MIN, INT_MAX);
-        return in;
+        // log 221: a 64-bit argument gets a random high word half the time
+        return abiExpandArgs(abi, in, [&](int& hi) {
+            if (rng.chance(0.5)) hi = rng.uniformInt(INT_MIN, INT_MAX);
+            return true;
+        });
     }
     std::vector<int> in(static_cast<size_t>(rng.uniformInt(0, maxLen)));
     bool wide = rng.chance(0.3);
@@ -938,7 +942,16 @@ std::vector<int> derivedConstants(const std::set<long long>& consts) {
     return out;
 }
 
+std::vector<std::vector<int>> boundaryInputsLogical(const Stmt& reference, const CFunctionAbi& abi);
+
+// log 221: one value per parameter, expanded to the input array
 std::vector<std::vector<int>> boundaryInputs(const Stmt& reference, const CFunctionAbi& abi) {
+    std::vector<std::vector<int>> res = boundaryInputsLogical(reference, abi);
+    for (auto& in : res) in = abiExpandArgs(abi, in);
+    return res;
+}
+
+std::vector<std::vector<int>> boundaryInputsLogical(const Stmt& reference, const CFunctionAbi& abi) {
     std::vector<std::vector<int>> res;
     if (abi.kind != CFunctionAbi::Kind::Scalars) return res;
     std::set<long long> consts;
@@ -1159,6 +1172,7 @@ long long Superoptimizer::cost(const Stmt& program) const {
         const auto& in = workload_[i];
         Interpreter interp(workloadLimits_[i]);
         interp.setWrapArithmetic(true);
+        interp.setWord64(problem_.abi().word64);
         interp.setCostModel(&model_);
         if (interp.run(program, in, problem_.numVars(), out) != RunStatus::COMPLETED) return -1;
         if (!problem_.isSolution(in, out)) return -1;
@@ -1176,13 +1190,17 @@ SuperoptResult Superoptimizer::run() {
     auto start = Clock::now();
     auto elapsed = [&] { return std::chrono::duration<double>(Clock::now() - start).count(); };
     const CFunctionAbi& abi = problem_.abi();
-    int arity = abi.kind == CFunctionAbi::Kind::Scalars ? static_cast<int>(abi.params.size()) : 0;
+    // the input array's length (log 221: a 64-bit argument takes two ints)
+    int arity = abi.kind == CFunctionAbi::Kind::Scalars
+                    ? static_cast<int>(abi.word64 ? abi.inputSlots : static_cast<int>(abi.params.size()))
+                    : 0;
     int numVars = problem_.numVars();
     Random rng(config_.seed);
     // Runs `p` on `in` within `limit` steps; true when it completes and agrees with the reference.
     auto agrees = [&](const Stmt& p, const std::vector<int>& in, long limit, std::vector<int>& out) {
         Interpreter interp(limit);
         interp.setWrapArithmetic(true);
+        interp.setWord64(problem_.abi().word64);
         return interp.run(p, in, numVars, out) == RunStatus::COMPLETED && problem_.isSolution(in, out);
     };
 
@@ -1240,8 +1258,12 @@ SuperoptResult Superoptimizer::run() {
         for (int i = 0; i < 200000; ++i) {
             const auto& seed = fuzzSeeds[static_cast<size_t>(r.uniformInt(0, static_cast<int>(fuzzSeeds.size()) - 1))];
             std::vector<int> in = mutateInput(seed, r, wlLo, wlHi, pc);
-            long steps = problem_.referenceSteps(in);
-            if (steps >= 0 && !agrees(p, in, stepBudget(steps), o)) return true;
+            std::vector<int> full = abiExpandArgs(abi, in, [&](int& hi) {
+                if (r.chance(0.5)) hi = static_cast<int>(r.engine()());
+                return true;
+            });
+            long steps = problem_.referenceSteps(full);
+            if (steps >= 0 && !agrees(p, full, stepBudget(steps), o)) return true;
         }
         return false;
     };
@@ -1395,7 +1417,7 @@ SuperoptResult Superoptimizer::run() {
         // Log 201: a unary function whose timing inputs are all bytes is timed in
         // a loop over a byte buffer (unsigned when they fit 0..255).
         std::string byteType, byteEligible;
-        if (scalarAbi && abi.params.size() == 1) {
+        if (scalarAbi && abiUnary32(abi)) {
             bool u8 = true, s8 = true;
             for (const auto* set : {&timing, &confirm})
                 for (const auto& in : *set) {
@@ -1502,7 +1524,7 @@ SuperoptResult Superoptimizer::run() {
 
     // Log 215: known programs first, matched by behaviour, then every idiom
     // rewrite of the reference. All of them are timed, outside timeFraction.
-    if (config_.recipes) {
+    if (config_.recipes && !abi.word64) {  // log 221: the catalog is 32-bit
         std::vector<Candidate> pool;
         std::vector<std::string> names;
         auto propose = [&](const std::string& name, Program p) {
@@ -1682,7 +1704,7 @@ SuperoptResult Superoptimizer::run() {
         // variable shift, and a wrong winner went through as `tested`). Where
         // the reference itself fails (undefined in C), the compiled values
         // are arbitrary, so a mismatch there does not refute the candidate.
-        const bool exhaustiveOk = abi.kind == CFunctionAbi::Kind::Scalars && abi.params.size() == 1;
+        const bool exhaustiveOk = abiUnary32(abi);
         const bool referenceTotal = cannotFail(problem_.referenceProgram(), 1);
         for (size_t k = 0; k < timed.size() && k < 3; ++k) {
             if (timed[k].speedup <= 1.0 + result.noiseThreshold) break;
@@ -1742,7 +1764,7 @@ SuperoptResult Superoptimizer::run() {
                         continue;
                     }
                     result.equivalence = "fuzzed";
-                } else if (abi.kind == CFunctionAbi::Kind::Scalars && abi.params.size() >= 2) {
+                } else if (abi.kind == CFunctionAbi::Kind::Scalars && (abi.params.size() >= 2 || abi.word64)) {
                     if (scalarFuzzRefutes(*timed[k].program)) {
                         ++result.fuzzRejected;
                         if (config_.verbose) std::cerr << "scalar fuzz refutes a timed winner\n";

@@ -60,6 +60,21 @@ ReferenceProblem::ReferenceProblem(CImport reference, int numVars, uint64_t seed
       seed_(seed),
       referenceInterp_(referenceStepLimit) {
     referenceInterp_.setWrapArithmetic(true);
+    referenceInterp_.setWord64(abi_.word64);
+}
+
+std::vector<int> ReferenceProblem::expandArgs(const std::vector<int>& args, Random* rng, double bigHigh) const {
+    if (!rng || bigHigh <= 0.0) return abiExpandArgs(abi_, args);
+    return abiExpandArgs(abi_, args, [&](int& hi) {
+        if (rng->chance(bigHigh)) hi = rng->uniformInt(INT_MIN, INT_MAX);
+        return true;
+    });
+}
+
+std::vector<std::vector<int>> ReferenceProblem::expandAll(std::vector<std::vector<int>> in, Random* rng,
+                                                          double bigHigh) const {
+    for (auto& a : in) a = expandArgs(a, rng, bigHigh);
+    return in;
 }
 
 std::unique_ptr<ReferenceProblem> ReferenceProblem::fromFile(const std::string& path, const std::string& func,
@@ -174,7 +189,7 @@ std::vector<Instance> ReferenceProblem::generateInstances(int level) const {
     size_t k = abi_.params.size();
     double gridSize = 1.0;
     for (size_t i = 0; i < k; ++i) gridSize *= 2.0 * m + 1.0;
-    if (gridSize <= 81) return toInstances(scalarGrid(-m, m));
+    if (gridSize <= 81) return toInstances(expandAll(scalarGrid(-m, m)));
     // Values near the bounds and powers of two inside the range, then
     // uniform samples, so a level is not won by small values alone.
     std::vector<int> special = {0, 1, -1, m, -m, m - 1, -m + 1};
@@ -203,7 +218,7 @@ std::vector<Instance> ReferenceProblem::generateInstances(int level) const {
         for (auto& a : args) a = rng.uniformInt(-m, m);
         inputs.push_back(args);
     }
-    return toInstances(inputs);
+    return toInstances(expandAll(std::move(inputs), &rng, level >= 8 ? 0.25 : 0.0));
 }
 
 std::string ReferenceProblem::describeLevel(int level) const {
@@ -234,7 +249,7 @@ std::vector<Instance> ReferenceProblem::generateAdversarialInstances(int level) 
                                 : rng.uniformInt(INT_MIN, INT_MAX);
         inputs.push_back(args);
     }
-    return toInstances(inputs);
+    return toInstances(expandAll(std::move(inputs), &rng, 0.5));
 }
 
 std::vector<std::vector<int>> ReferenceProblem::exhaustiveInputs(int n) const {
@@ -251,7 +266,7 @@ std::vector<std::vector<int>> ReferenceProblem::exhaustiveInputs(int n) const {
     // Only the reference's domain (log 192: musl's days_in_month shifts by
     // m - 1, undefined outside m in 1..32; a candidate failing exactly where
     // the reference fails is not a generalization failure).
-    std::vector<std::vector<int>> grid = scalarGrid(-r, r), in;
+    std::vector<std::vector<int>> grid = expandAll(scalarGrid(-r, r)), in;
     for (auto& g : grid)
         if (expected(g)) in.push_back(std::move(g));
     return in;
@@ -289,6 +304,7 @@ Instance ReferenceProblem::generateBenchmarkInstance(int n, uint64_t seed) const
         // n is the magnitude of the arguments (as for gcd / is_prime).
         input.resize(abi_.params.size());
         for (auto& x : input) x = rng.uniformInt(std::max(1, n / 2), std::max(1, n));
+        input = expandArgs(input);
     }
     std::optional<std::vector<int>> e = expected(input);
     return {input, e ? *e : std::vector<int>{}};

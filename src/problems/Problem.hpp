@@ -99,6 +99,8 @@ public:
     // a problem whose specification is C code (ReferenceProblem). Default
     // false: an overflowing multiply stays a runtime error, as before.
     virtual bool wrapArithmetic() const { return false; }
+    // Log 221: scalars are 64-bit (Interpreter::setWord64); the C reference uses a 64-bit type.
+    virtual bool word64() const { return false; }
 
     // Number of scalar integer variables a generated program may use.
     virtual int numVars() const = 0;

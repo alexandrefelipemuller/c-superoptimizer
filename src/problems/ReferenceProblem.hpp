@@ -63,9 +63,17 @@ public:
 
     static int magnitude(int level);
 
+    bool word64() const override { return abi_.word64; }
+
 private:
     std::vector<Instance> toInstances(const std::vector<std::vector<int>>& inputs) const;
     std::vector<std::vector<int>> scalarGrid(int lo, int hi) const;
+    // Log 221: the input array of a scalar call from one value per parameter:
+    // a 64-bit parameter takes two ints (low, high = the sign of the value, or
+    // with probability `bigHigh` a random high word), padded to inputSlots.
+    std::vector<int> expandArgs(const std::vector<int>& args, class Random* rng = nullptr, double bigHigh = 0.0) const;
+    std::vector<std::vector<int>> expandAll(std::vector<std::vector<int>> in, class Random* rng = nullptr,
+                                            double bigHigh = 0.0) const;
 
     Program reference_;
     CFunctionAbi abi_;

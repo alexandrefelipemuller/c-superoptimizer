@@ -39,11 +39,26 @@ def rand_int(rng):
     return rng.randint(INT_MIN, INT_MAX)
 
 
-def gen_inputs(abi, params, n, rng):
+def expand_slots(vals, slots, wret, rng):
+    """Log 221: word64 scalars: a 64-bit argument is two ints (low, high: its
+    sign, or half the time a random word); padded for a 64-bit result."""
+    out = []
+    for v, k in zip(vals, slots):
+        out.append(v)
+        if k == 2:
+            out.append(rng.randint(INT_MIN, INT_MAX) if rng.random() < 0.5 else (-1 if v < 0 else 0))
+    while wret and len(out) < 2:
+        out.append(0)
+    return out
+
+
+def gen_inputs(abi, params, n, rng, word64=None):
     lines = []
     for _ in range(n):
         if abi == "scalars":
             vals = [rand_int(rng) for _ in range(params)]
+            if word64:
+                vals = expand_slots(vals, word64[0], word64[1], rng)
         else:
             length = rng.randint(0, 9)
             small = rng.random() < 0.6
@@ -75,7 +90,15 @@ int main(void) {
 """
 
 
-def harness_source(abi, returns, params):
+def harness_source(abi, returns, params, word64=None):
+    if abi == "scalars" and word64:
+        # log 221: the typed wrappers take the input ints and return long long
+        n = sum(word64[0]) + (1 if word64[1] and sum(word64[0]) < 2 else 0)
+        args = ", ".join(f"int a{i}" for i in range(n))
+        call = ", ".join(f"v[{i}]" for i in range(n))
+        protos = f"long long ref_fn({args});\nlong long emit_fn({args});"
+        body = f'        printf("%lld|%lld|1\\n", ref_fn({call}), emit_fn({call}));'
+        return HARNESS % {"protos": protos, "body": body}
     if abi == "scalars":
         args = ", ".join(f"int a{i}" for i in range(params))
         call = ", ".join(f"v[{i}]" for i in range(params))
@@ -132,7 +155,21 @@ def linkable(src, func, out, new, signature=None, adapter=None):
     if signature:
         abi, returns, params = signature[:3]
         wide = signature[3] if len(signature) > 3 else None
-        if abi == "scalars":
+        word64 = signature[4] if len(signature) > 4 else None
+        if abi == "scalars" and word64:
+            # Log 221: the wrapper rebuilds each 64-bit argument from two ints.
+            slots, wret = word64
+            n = sum(slots) + (1 if wret and sum(slots) < 2 else 0)
+            ps = ", ".join(f"int a{i}" for i in range(n))
+            args, k = [], 0
+            for s_ in slots:
+                if s_ == 2:
+                    args.append(f"(long long)(((unsigned long long)(unsigned)a{k + 1} << 32) | (unsigned)a{k})")
+                else:
+                    args.append(f"a{k}")
+                k += s_
+            text += f"\nlong long {new}({ps}) {{ return (long long){func}({', '.join(args)}); }}\n"
+        elif abi == "scalars":
             ps = ", ".join(f"int a{i}" for i in range(params))
             # Log 219: unsigned 64-bit parameters get the input zero-extended; a
             # 64-bit result that does not fit 32 bits is flipped so it cannot match.
@@ -169,6 +206,8 @@ def check(path, algosearch, workdir, n_inputs, rng, min_compared, native_timeout
     hw = re.search(r" wideu=([\d,]+)", head.stdout.splitlines()[0])
     wide = (tuple(int(k) for k in hw.group(1).split(",")) if hw else (), " wideret=1" in head.stdout.splitlines()[0])
     adapted = " adapter=1" in head.stdout.splitlines()[0]
+    hs = re.search(r" word64=1 slots=([\d,]+)", head.stdout.splitlines()[0])
+    word64 = (tuple(int(k) for k in hs.group(1).split(",")), " wret=1" in head.stdout.splitlines()[0]) if hs else None
     func, abi, returns, params = m.group(1), m.group(2), m.group(3), int(m.group(4))
     if candidate:
         with open(candidate) as f:
@@ -183,11 +222,11 @@ def check(path, algosearch, workdir, n_inputs, rng, min_compared, native_timeout
     with open(os.path.join(d, "emitted.c"), "w") as f:
         f.write(emitted_text)
     with open(os.path.join(d, "harness.c"), "w") as f:
-        f.write(harness_source(abi, returns, params))
+        f.write(harness_source(abi, returns, params, word64))
     cc = ["gcc", "-O2", "-fwrapv", "-w"]
     for src, obj, new in ((path, "ref.o", "ref_fn"), (os.path.join(d, "emitted.c"), "emit.o", "emit_fn")):
         src, flags = linkable(src, func, os.path.join(d, new + "_src.c"), new,
-                              (abi, returns, params, wide) if narrow else None,
+                              (abi, returns, params, wide, word64) if (narrow or word64) else None,
                               adapter_text(algosearch, path, new, new + "_typed") if adapted else None)
         r = run(cc + flags + ["-c", src, "-o", os.path.join(d, obj)])
         if r.returncode != 0:
@@ -200,7 +239,7 @@ def check(path, algosearch, workdir, n_inputs, rng, min_compared, native_timeout
     if inputs_file:
         inputs = [l.strip() for l in open(inputs_file) if l.strip()][:n_inputs]
     else:
-        inputs = gen_inputs(abi, params, n_inputs, rng)
+        inputs = gen_inputs(abi, params, n_inputs, rng, word64)
     with open(os.path.join(d, "inputs.txt"), "w") as f:
         f.write("\n".join(inputs) + "\n")
     interp = run([algosearch, "c-import", path, "--eval", os.path.join(d, "inputs.txt")])
@@ -219,7 +258,16 @@ def check(path, algosearch, workdir, n_inputs, rng, min_compared, native_timeout
     bad = []
     for (inp, mini), line in zip(kept, native.stdout.splitlines()):
         ref, emit, same_array = line.split("|")
-        if not (mini == ref == emit and same_array == "1"):
+        if word64:
+            # log 221: compare the result's bits (64 for a 64-bit result, else 32)
+            bits = 64 if word64[1] else 32
+            parts = [int(x) for x in mini.split()]
+            mv = (parts[0] & 0xFFFFFFFF) | ((parts[1] & 0xFFFFFFFF) << 32) if word64[1] else parts[0]
+            norm = lambda x: int(x) % (1 << bits)
+            same = norm(mv) == norm(ref) == norm(emit)
+        else:
+            same = mini == ref == emit
+        if not (same and same_array == "1"):
             bad.append(f"input [{inp}]: interpreter={mini} original={ref} regenerated={emit} array_same={same_array}")
     summary = (f"{abi}/{returns}: {len(kept)} compared, dropped {dropped['ERROR']} error "
                f"+ {dropped['TIMEOUT']} timeout")

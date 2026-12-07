@@ -508,8 +508,8 @@ TEST(compiled_timer_uses_the_given_flags_and_rejects_shell_characters) {
 TEST(compiled_timer_zero_extends_unsigned_64_bit_parameters) {
     const std::string src = "unsigned long f(unsigned long x) { return x >> 31; }";
     CImport imp = importCFunction(src);
-    CHECK(imp.abi.wide32);
-    CompiledTimer t(src, imp.abi, {{-1}, {5}}, "/tmp/algosearch_test_wide219");
+    CHECK(imp.abi.word64);  // log 221: x as two ints (low, high)
+    CompiledTimer t(src, imp.abi, {{-1, -1}, {5, 0}, {0, 7}}, "/tmp/algosearch_test_wide219");
     CompiledTimer::Check c = t.check(emitCFunction(*imp.program, imp.abi));
     CHECK(c.ok);
     CHECK_EQ(c.mismatches, 0);

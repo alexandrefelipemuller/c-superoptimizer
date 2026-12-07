@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 #include "ast/Expr.hpp"
 #include "interpreter/CostModel.hpp"
@@ -20,8 +21,12 @@ namespace {
 // costs more than the interpretation itself.
 enum class Flow : unsigned char { Ok, Return, Continue, Break, Timeout, Error };
 
+// W: the scalar word. int is the original 32-bit machine; long long is the
+// word64 mode (log 221): scalars and expressions are 64-bit, the array
+// stays int (reads sign-extend, writes keep the low 32 bits).
+template <class W>
 struct Environment {
-    std::vector<int> vars;
+    std::vector<W> vars;
     std::vector<int> arr;
     // Second working array (see ExprKind::AuxAccess/StmtKind::AssignAux),
     // always allocated (zero-initialized, same length as arr) so no extra
@@ -53,14 +58,19 @@ struct Environment {
 
 // True once execution must stop unwinding towards run(); every recursive
 // call site checks this immediately after returning.
-inline bool aborted(const Environment& env) { return env.flow != Flow::Ok; }
+template <class W>
+inline bool aborted(const Environment<W>& env) { return env.flow != Flow::Ok; }
 
-inline void tick(Environment& env) {
+template <class W>
+inline void tick(Environment<W>& env) {
     env.steps++;
     if (env.steps > env.stepLimit) env.flow = Flow::Timeout;
 }
 
-int evalExpr(const Expr& e, Environment& env) {
+template <class W>
+W evalExpr(const Expr& e, Environment<W>& env) {
+    using UW = std::make_unsigned_t<W>;
+    constexpr int kBits = static_cast<int>(sizeof(W) * 8);
     tick(env);
     if (aborted(env)) return 0;
     if (env.costModel) env.cost += env.costModel->weight(e);
@@ -74,7 +84,7 @@ int evalExpr(const Expr& e, Environment& env) {
             }
             return env.vars[e.varIndex];
         case ExprKind::ArrayAccess: {
-            int idx = evalExpr(*e.lhs, env);
+            W idx = evalExpr(*e.lhs, env);
             if (aborted(env)) return 0;
             if (idx < 0 || static_cast<size_t>(idx) >= env.arr.size()) {
                 env.flow = Flow::Error;
@@ -83,7 +93,7 @@ int evalExpr(const Expr& e, Environment& env) {
             return env.arr[idx];
         }
         case ExprKind::AuxAccess: {
-            int idx = evalExpr(*e.lhs, env);
+            W idx = evalExpr(*e.lhs, env);
             if (aborted(env)) return 0;
             if (idx < 0 || static_cast<size_t>(idx) >= env.aux.size()) {
                 env.flow = Flow::Error;
@@ -110,17 +120,17 @@ int evalExpr(const Expr& e, Environment& env) {
             // Operands are evaluated left-then-right and short-circuit on
             // abort; a completing run ticks both sides exactly as before, so
             // step counts (and hence timeouts) are unchanged.
-            int a = evalExpr(*e.lhs, env);
+            W a = evalExpr(*e.lhs, env);
             if (aborted(env)) return 0;
-            int b = evalExpr(*e.rhs, env);
+            W b = evalExpr(*e.rhs, env);
             if (aborted(env)) return 0;
             switch (e.kind) {
                 // Two's-complement wraparound, computed in unsigned so an
                 // overflow is defined behavior. Same values the plain signed
                 // `a + b` produced on every platform this runs on, minus the
                 // undefined behavior the compiler was free to exploit.
-                case ExprKind::Add: return static_cast<int>(static_cast<unsigned>(a) + static_cast<unsigned>(b));
-                case ExprKind::Sub: return static_cast<int>(static_cast<unsigned>(a) - static_cast<unsigned>(b));
+                case ExprKind::Add: return static_cast<W>(static_cast<UW>(a) + static_cast<UW>(b));
+                case ExprKind::Sub: return static_cast<W>(static_cast<UW>(a) - static_cast<UW>(b));
                 case ExprKind::Lt: return a < b ? 1 : 0;
                 case ExprKind::Gt: return a > b ? 1 : 0;
                 case ExprKind::Le: return a <= b ? 1 : 0;
@@ -134,6 +144,15 @@ int evalExpr(const Expr& e, Environment& env) {
                     // an ordinary runtime error, same bucket as an
                     // out-of-bounds array access -- a generated candidate
                     // that overflows just scores as broken, nothing crashes.
+                    if constexpr (sizeof(W) == 8) {
+                        if (env.wrapArithmetic) return static_cast<W>(static_cast<UW>(a) * static_cast<UW>(b));
+                        W r;
+                        if (__builtin_mul_overflow(a, b, &r)) {
+                            env.flow = Flow::Error;
+                            return 0;
+                        }
+                        return r;
+                    } else {
                     long long wide = static_cast<long long>(a) * static_cast<long long>(b);
                     if (env.wrapArithmetic) return static_cast<int>(static_cast<unsigned>(wide));
                     if (wide < std::numeric_limits<int>::min() || wide > std::numeric_limits<int>::max()) {
@@ -141,16 +160,17 @@ int evalExpr(const Expr& e, Environment& env) {
                         return 0;
                     }
                     return static_cast<int>(wide);
+                    }
                 }
                 case ExprKind::Div:
                     // INT_MIN / -1 overflows (UB) the same way Mul can.
-                    if (b == 0 || (a == std::numeric_limits<int>::min() && b == -1)) {
+                    if (b == 0 || (a == std::numeric_limits<W>::min() && b == -1)) {
                         env.flow = Flow::Error;
                         return 0;
                     }
                     return a / b;
                 case ExprKind::Mod:
-                    if (b == 0 || (a == std::numeric_limits<int>::min() && b == -1)) {
+                    if (b == 0 || (a == std::numeric_limits<W>::min() && b == -1)) {
                         env.flow = Flow::Error;
                         return 0;
                     }
@@ -159,13 +179,13 @@ int evalExpr(const Expr& e, Environment& env) {
                 case ExprKind::BitOr: return a | b;
                 case ExprKind::BitXor: return a ^ b;
                 case ExprKind::Shl:
-                    if (b < 0 || b >= 32) {
+                    if (b < 0 || b >= kBits) {
                         env.flow = Flow::Error;
                         return 0;
                     }
-                    return static_cast<int>(static_cast<unsigned>(a) << b);
+                    return static_cast<W>(static_cast<UW>(a) << b);
                 case ExprKind::Shr:
-                    if (b < 0 || b >= 32) {
+                    if (b < 0 || b >= kBits) {
                         env.flow = Flow::Error;
                         return 0;
                     }
@@ -178,18 +198,32 @@ int evalExpr(const Expr& e, Environment& env) {
     return 0;
 }
 
-void execBlock(const std::vector<std::unique_ptr<Stmt>>& stmts, Environment& env);
+template <class W>
+void execBlock(const std::vector<std::unique_ptr<Stmt>>& stmts, Environment<W>& env);
 
-void execStmt(const Stmt& s, Environment& env) {
+// The trace hook takes int vectors; word64 runs pass their low 32 bits.
+template <class W>
+inline const std::vector<int>& traceVars(const Environment<W>& env) {
+    if constexpr (sizeof(W) == 4) {
+        return env.vars;
+    } else {
+        thread_local std::vector<int> v;
+        v.assign(env.vars.begin(), env.vars.end());
+        return v;
+    }
+}
+
+template <class W>
+void execStmt(const Stmt& s, Environment<W>& env) {
     tick(env);
     if (aborted(env)) return;
     if (env.costModel) env.cost += env.costModel->weight(s);
     // Section 65: assignment sites are traced too (If/While trace at their
     // condition, below).
-    if (&s == env.traceSite && s.kind != StmtKind::If && s.kind != StmtKind::While) (*env.traceFn)(env.vars, env.arr);
+    if (&s == env.traceSite && s.kind != StmtKind::If && s.kind != StmtKind::While) (*env.traceFn)(traceVars(env), env.arr);
     switch (s.kind) {
         case StmtKind::Assign: {
-            int value = evalExpr(*s.valueExpr, env);
+            W value = evalExpr(*s.valueExpr, env);
             if (aborted(env)) return;
             if (s.varIndex < 0 || static_cast<size_t>(s.varIndex) >= env.vars.size()) {
                 env.flow = Flow::Error;
@@ -199,33 +233,33 @@ void execStmt(const Stmt& s, Environment& env) {
             break;
         }
         case StmtKind::AssignArray: {
-            int idx = evalExpr(*s.indexExpr, env);
+            W idx = evalExpr(*s.indexExpr, env);
             if (aborted(env)) return;
-            int value = evalExpr(*s.valueExpr, env);
+            W value = evalExpr(*s.valueExpr, env);
             if (aborted(env)) return;
             if (idx < 0 || static_cast<size_t>(idx) >= env.arr.size()) {
                 env.flow = Flow::Error;
                 return;
             }
-            env.arr[idx] = value;
+            env.arr[idx] = static_cast<int>(value);
             break;
         }
         case StmtKind::AssignAux: {
-            int idx = evalExpr(*s.indexExpr, env);
+            W idx = evalExpr(*s.indexExpr, env);
             if (aborted(env)) return;
-            int value = evalExpr(*s.valueExpr, env);
+            W value = evalExpr(*s.valueExpr, env);
             if (aborted(env)) return;
             if (idx < 0 || static_cast<size_t>(idx) >= env.aux.size()) {
                 env.flow = Flow::Error;
                 return;
             }
-            env.aux[idx] = value;
+            env.aux[idx] = static_cast<int>(value);
             break;
         }
         case StmtKind::Call: {
-            int lo = evalExpr(*s.indexExpr, env);
+            W lo = evalExpr(*s.indexExpr, env);
             if (aborted(env)) return;
-            int hi = evalExpr(*s.indexExpr2, env);
+            W hi = evalExpr(*s.indexExpr2, env);
             if (aborted(env)) return;
             if (env.recursionDepth >= env.maxRecursionDepth) {
                 env.flow = Flow::Error;
@@ -238,9 +272,9 @@ void execStmt(const Stmt& s, Environment& env) {
             // Ordinary call-by-value: saved and restored around the call so
             // the caller's own locals are untouched by whatever the callee
             // does to its copies.
-            std::vector<int> savedVars = env.vars;
+            std::vector<W> savedVars = env.vars;
             std::fill(env.vars.begin(), env.vars.end(), 0);
-            if (!env.vars.empty()) env.vars[0] = static_cast<int>(env.arr.size());
+            if (!env.vars.empty()) env.vars[0] = static_cast<W>(env.arr.size());
             if (env.vars.size() > 1) env.vars[1] = lo;
             if (env.vars.size() > 2) env.vars[2] = hi;
             env.recursionDepth++;
@@ -252,8 +286,8 @@ void execStmt(const Stmt& s, Environment& env) {
             break;
         }
         case StmtKind::If: {
-            if (&s == env.traceSite) (*env.traceFn)(env.vars, env.arr);
-            int cond = evalExpr(*s.cond, env);
+            if (&s == env.traceSite) (*env.traceFn)(traceVars(env), env.arr);
+            W cond = evalExpr(*s.cond, env);
             if (aborted(env)) return;
             if (cond != 0) {
                 execBlock(s.body, env);
@@ -264,8 +298,8 @@ void execStmt(const Stmt& s, Environment& env) {
         }
         case StmtKind::While: {
             for (;;) {
-                if (&s == env.traceSite) (*env.traceFn)(env.vars, env.arr);
-                int cond = evalExpr(*s.cond, env);
+                if (&s == env.traceSite) (*env.traceFn)(traceVars(env), env.arr);
+                W cond = evalExpr(*s.cond, env);
                 if (env.costModel) env.cost += env.costModel->loopCheck;
                 if (aborted(env) || cond == 0) return;
                 tick(env);
@@ -283,9 +317,9 @@ void execStmt(const Stmt& s, Environment& env) {
             }
         }
         case StmtKind::Swap: {
-            int i1 = evalExpr(*s.indexExpr, env);
+            W i1 = evalExpr(*s.indexExpr, env);
             if (aborted(env)) return;
-            int i2 = evalExpr(*s.indexExpr2, env);
+            W i2 = evalExpr(*s.indexExpr2, env);
             if (aborted(env)) return;
             if (i1 < 0 || static_cast<size_t>(i1) >= env.arr.size() || i2 < 0 ||
                 static_cast<size_t>(i2) >= env.arr.size()) {
@@ -310,7 +344,8 @@ void execStmt(const Stmt& s, Environment& env) {
     }
 }
 
-void execBlock(const std::vector<std::unique_ptr<Stmt>>& stmts, Environment& env) {
+template <class W>
+void execBlock(const std::vector<std::unique_ptr<Stmt>>& stmts, Environment<W>& env) {
     for (const auto& s : stmts) {
         execStmt(*s, env);
         if (aborted(env)) return;
@@ -321,37 +356,34 @@ void execBlock(const std::vector<std::unique_ptr<Stmt>>& stmts, Environment& env
 
 thread_local long long Interpreter::lastCost_ = 0;
 
-RunStatus Interpreter::run(const Stmt& program, const std::vector<int>& input, int numVars, std::vector<int>& output,
-                            long* stepsOut, std::vector<int>* varsOut) const {
-    // One environment per thread, reused across the millions of runs a search
-    // performs: the vars/arr buffers keep their capacity, so a run costs no
-    // heap allocation at all once warm. Safe because run() is reentrancy-free
-    // (no nested interpretation) and threads never share an Environment.
-    thread_local Environment env;
+template <class W>
+RunStatus runWith(const Interpreter& p, const Stmt& program, const std::vector<int>& input, int numVars,
+                  std::vector<int>& output, long* stepsOut, std::vector<int>* varsOut) {
+    thread_local Environment<W> env;
     env.vars.assign(static_cast<size_t>(numVars), 0);
-    if (numVars > 0) env.vars[0] = static_cast<int>(input.size());
+    if (numVars > 0) env.vars[0] = static_cast<W>(input.size());
     env.arr.assign(input.begin(), input.end());
     env.aux.assign(input.size(), 0);
     env.steps = 0;
-    env.stepLimit = stepLimit_;
+    env.stepLimit = p.stepLimit_;
     env.flow = Flow::Ok;
     env.root = &program;
     env.recursionDepth = 0;
-    env.maxRecursionDepth = maxRecursionDepth_;
-    env.wrapArithmetic = wrapArithmetic_;
-    env.costModel = costModel_;
+    env.maxRecursionDepth = p.maxRecursionDepth_;
+    env.wrapArithmetic = p.wrapArithmetic_;
+    env.costModel = p.costModel_;
     env.cost = 0;
-    env.traceSite = traceFn_ ? traceSite_ : nullptr;
-    env.traceFn = &traceFn_;
-    if (seedRecursionBounds_ && numVars > 2) {
+    env.traceSite = p.traceFn_ ? p.traceSite_ : nullptr;
+    env.traceFn = &p.traceFn_;
+    if (p.seedRecursionBounds_ && numVars > 2) {
         env.vars[1] = 0;
-        env.vars[2] = static_cast<int>(input.size());
+        env.vars[2] = static_cast<W>(input.size());
     }
 
     execStmt(program, env);
 
     if (stepsOut) *stepsOut = env.steps;
-    lastCost_ = env.cost;
+    Interpreter::lastCost_ = env.cost;
 
     switch (env.flow) {
         case Flow::Timeout:
@@ -368,11 +400,17 @@ RunStatus Interpreter::run(const Stmt& program, const std::vector<int>& input, i
             break;
     }
 
-    if (varsOut) *varsOut = env.vars;
+    if (varsOut) varsOut->assign(env.vars.begin(), env.vars.end());
     // Hand the array over instead of copying it; env.arr inherits output's
     // old storage and is refilled by the assign() above on the next run.
     output.swap(env.arr);
     return RunStatus::COMPLETED;
+}
+
+RunStatus Interpreter::run(const Stmt& program, const std::vector<int>& input, int numVars, std::vector<int>& output,
+                            long* stepsOut, std::vector<int>* varsOut) const {
+    if (word64_) return runWith<long long>(*this, program, input, numVars, output, stepsOut, varsOut);
+    return runWith<int>(*this, program, input, numVars, output, stepsOut, varsOut);
 }
 
 }  // namespace algosearch
