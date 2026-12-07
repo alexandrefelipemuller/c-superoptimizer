@@ -393,3 +393,4 @@ Generated from the headers of `FINDINGS.md` as it stood at commit `5706b0c` (tag
 | 217. Table/closed-form recipes match nothing: targets use 64-bit long, import is the limit | 11_sections_121-125.md | 3803 |
 | 218. Rosetta A/B with recipes (12 -> 23 robust gains, 0 worse); _Bool import (+28 Rosetta, +6 TheAlgorithms) | 11_sections_121-125.md | 3809 |
 | 219. 64-bit params in wide32; A/B on 94 new functions: 10 -> 31 robust gains with recipes, 1 loss | 11_sections_121-125.md | 3823 |
+| 220. SQLite census: 10/2,528 import, no recipe match, nothing to splice | 11_sections_121-125.md | 3840 |
