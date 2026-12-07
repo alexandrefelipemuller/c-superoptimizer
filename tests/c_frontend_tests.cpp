@@ -545,7 +545,11 @@ TEST(c_import_models_64_bit_lengths_in_32_bits_and_says_so) {
     CHECK(c.find("unsigned long f(const unsigned char *p, size_t len)") != std::string::npos);
     CHECK(c.find("#include <stddef.h>") != std::string::npos);
     CHECK(!importCFunction("int f(const int *a, int n) { return n; }").abi.wide32);
-    CHECK(rejects("long f(long x) { return x + 1; }"));                                    // 64-bit scalar parameter
+    // Log 219: 64-bit scalar parameters import under the same assumption.
+    CImport w = importCFunction("long f(long x, unsigned long y) { return x + (long)(y >> 1); }");
+    CHECK(w.abi.wide32);
+    CHECK_EQ(runImport(w, {5, 8}, ok)[0], 9);
+    CHECK(emitCFunction(*w.program, w.abi).find("long f(long x, unsigned long y)") != std::string::npos);
     CHECK(rejects("void f(unsigned char *p, int n) { p[0] = 1; }"));                      // byte write-back
     CHECK(rejects("int f(const unsigned char *p, int n) { const int *q = 0; return n; }"));  // other element type
 }
