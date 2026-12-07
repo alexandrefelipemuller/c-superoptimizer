@@ -112,13 +112,29 @@ std::string prefixFunctions(const std::string& src, const std::string& prefix, c
     return out;
 }
 
+// Log 219: an unsigned 64-bit parameter gets the int input zero-extended,
+// the value the 32-bit model computes with (a sign-extended -1 would be 2^64 - 1).
+// Log 219: code kept by the census uses `bool` without its <stdbool.h>.
+std::string boolHeader(const std::string& src) {
+    static const std::regex word("\\bbool\\b"), own("(typedef[^;]*\\bbool\\s*;|#\\s*define\\s+bool\\b|#\\s*include\\s*<stdbool\\.h>)");
+    return std::regex_search(src, word) && !std::regex_search(src, own) ? "#include <stdbool.h>\n" : "";
+}
+
+std::string argCast(const CFunctionAbi& abi, size_t k) {
+    if (!abi.wide32 || k >= abi.paramTypes.size()) return "";
+    const std::string& t = abi.paramTypes[k];
+    bool unsignedWide = t == "size_t" || t == "uint64_t" || t == "uintptr_t" ||
+                        (t.rfind("unsigned long", 0) == 0);
+    return unsignedWide ? "(unsigned)" : "";
+}
+
 std::string callFor(const CFunctionAbi& abi, const std::string& fn, const std::string& byteType) {
     if (byteType == "unsigned char") return "acc += " + fn + "(h_u8[i]);";
     if (byteType == "signed char") return "acc += " + fn + "(h_s8[i]);";
     if (abi.kind == CFunctionAbi::Kind::Scalars) {
         std::string args;
         for (size_t k = 0; k < abi.params.size(); ++k)
-            args += (k ? ", " : "") + std::string("h_data[h_off[i] + ") + std::to_string(k) + "]";
+            args += (k ? ", " : "") + argCast(abi, k) + "h_data[h_off[i] + " + std::to_string(k) + "]";
         return "acc += " + fn + "(" + args + ");";
     }
     std::string target = needsAdapter(abi) ? fn + "_abi" : fn;
@@ -181,7 +197,7 @@ CompiledTimer::Check CompiledTimer::check(const std::string& candidateSource) co
 
 std::string CompiledTimer::harnessSource(const std::string& candidateSource) const {
     std::string src = harnessTemplate;
-    std::string ref = prefixFunctions(originalSource_, "ref_", abi_.name);
+    std::string ref = boolHeader(originalSource_) + prefixFunctions(originalSource_, "ref_", abi_.name);
     std::string cand = prefixFunctions(candidateSource, "cand_", abi_.name);
     // Log 210: the candidate may be the original itself (self-control), so
     // every type name the original declares (struct tags, typedefs: a unit
@@ -220,8 +236,16 @@ std::string CompiledTimer::harnessSource(const std::string& candidateSource) con
     } else {
         cand = on + cand + "\n" + off;
     }
-    src = replaceAll(src, "%REF%", ref);
-    src = replaceAll(src, "%CAND%", cand);
+    // Log 219: the candidate's #include lines go first, outside the renaming
+    // macros (glibc's <stdint.h> declares `__uint64_t`, which the original's
+    // preamble also typedefs).
+    std::string includes, rest;
+    {
+        std::istringstream in(cand);
+        std::string line;
+        while (std::getline(in, line)) (line.rfind("#include", 0) == 0 ? includes : rest) += line + "\n";
+    }
+    src = includes + replaceAll(replaceAll(src, "%REF%", ref), "%CAND%", rest);
     src = replaceAll(src, "%CALL_REF%", callFor(abi_, "ref_fn", byteType_));
     src = replaceAll(src, "%CALL_CAND%", callFor(abi_, "cand_fn", byteType_));
     return src;
@@ -301,7 +325,7 @@ CompiledTimer::Exhaustive CompiledTimer::exhaustive(const std::string& candidate
     // because its check timed out and the mismatches were lost.)
     const std::string cap = std::to_string(maxListed);
     std::string src = "#include <stdio.h>\n#include <signal.h>\n#include <time.h>\n#include <unistd.h>\n" +
-                      prefixFunctions(originalSource_, "ref_", abi_.name) + "\n" +
+                      boolHeader(originalSource_) + prefixFunctions(originalSource_, "ref_", abi_.name) + "\n" +
                       prefixFunctions(candidateSource, "cand_", abi_.name) +
                       "\nstatic volatile long long bad_; static volatile int list_[" + cap + "];\n"
                       "static void report_(void) {\n"
@@ -310,7 +334,7 @@ CompiledTimer::Exhaustive CompiledTimer::exhaustive(const std::string& candidate
                       "    fflush(stdout);\n}\n"
                       "static void onAlarm_(int s) { (void)s; report_(); _exit(3); }\n"
                       "static void check_(int y) {\n"
-                      "    if (ref_fn(y) != cand_fn(y)) {\n"
+                      "    if (ref_fn(" + argCast(abi_, 0) + "y) != cand_fn(" + argCast(abi_, 0) + "y)) {\n"
                       "        _Pragma(\"omp critical\")\n"
                       "        { if (bad_ < " + cap + ") list_[bad_] = y; bad_ = bad_ + 1; }\n    }\n}\n"
                       "int main(void) {\n"

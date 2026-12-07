@@ -762,11 +762,7 @@ struct Translator {
         }
         // A cast between int and unsigned keeps the bits and changes the type;
         // a cast to a narrower type truncates.
-        {
-            size_t k = 1;
-            if (isWord("const", k)) ++k;
-            if (isPunct("(") && isWord("long", k)) failAt(line, "cast to 'long' not supported");
-        }
+        // Log 219: a cast to a 64-bit type is modelled in 32 bits (wide), like its variables.
         if (isPunct("(") && atIntTypeAt(1)) {
             ++pos;
             auto e = node("cast", line);
@@ -1757,8 +1753,8 @@ struct Translator {
             if (params.empty()) failAt(peek().line, "functions without parameters not supported");
             if (!abi.returnsValue) failAt(peek().line, "a void function of scalars has no observable result");
             abi.kind = CFunctionAbi::Kind::Scalars;
-            for (const auto& p : params)
-                if (p.type.wide) failAt(p.line, "64-bit scalar parameters not supported (only as an array length)");
+            // Log 219: 64-bit parameters are modelled in 32 bits like the other wide
+            // types; the wide32 gate rejects the function where that is wrong.
             for (size_t i = 0; i < params.size(); ++i) {
                 int v = nextVar++;
                 scopes.back()[params[i].name] = v;
@@ -1890,7 +1886,15 @@ struct Emitter {
     // only array write is its result, so the caller's array stays untouched).
     bool liftReturn = false;
 
-    explicit Emitter(const CFunctionAbi& a) : abi(a) {}
+    // Log 219: an unsigned 64-bit result holds the zero-extended 32-bit value
+    // (a plain int would be sign-extended: 0xffffffff -> 2^64 - 1).
+    std::string retCast;
+
+    explicit Emitter(const CFunctionAbi& a) : abi(a) {
+        const std::string& t = a.returnType;
+        if (a.wide32 && (t == "size_t" || t == "uint64_t" || t == "uintptr_t" || t.rfind("unsigned long", 0) == 0))
+            retCast = "(unsigned)";
+    }
 
     static bool isResultWrite(const Stmt& s) {
         return s.kind == StmtKind::AssignArray && s.indexExpr->kind == ExprKind::IntConst &&
@@ -1904,12 +1908,12 @@ struct Emitter {
         bool returned = false;
         for (size_t i = 0; i < b.size(); ++i) {
             if (liftReturn && topLevel && i + 1 == b.size() && isResultWrite(*b[i])) {
-                out << std::string(static_cast<size_t>(indent) * 4, ' ') << "return " << cExpr(*b[i]->valueExpr, arrName)
+                out << std::string(static_cast<size_t>(indent) * 4, ' ') << "return " << (retCast.empty() ? cExpr(*b[i]->valueExpr, arrName) : retCast + "(" + cExpr(*b[i]->valueExpr, arrName) + ")")
                     << ";\n";
                 return true;
             }
             if (liftReturn && i + 1 < b.size() && isResultWrite(*b[i]) && b[i + 1]->kind == StmtKind::Return) {
-                out << std::string(static_cast<size_t>(indent) * 4, ' ') << "return " << cExpr(*b[i]->valueExpr, arrName)
+                out << std::string(static_cast<size_t>(indent) * 4, ' ') << "return " << (retCast.empty() ? cExpr(*b[i]->valueExpr, arrName) : retCast + "(" + cExpr(*b[i]->valueExpr, arrName) + ")")
                     << ";\n";
                 ++i;
                 returned = true;
@@ -1956,7 +1960,7 @@ struct Emitter {
                     << "[i_] = " << arrName << "[j_]; " << arrName << "[j_] = t_; }\n";
                 return false;
             case StmtKind::Return:
-                out << pad << (abi.returnsValue ? "return " + arrName + "[0];\n" : std::string("return;\n"));
+                out << pad << (abi.returnsValue ? "return " + retCast + arrName + "[0];\n" : std::string("return;\n"));
                 return true;
             case StmtKind::Continue:
                 out << pad << "continue;\n";

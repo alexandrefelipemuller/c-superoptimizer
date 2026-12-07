@@ -1,3 +1,4 @@
+#include <set>
 #include "superopt/CImportTool.hpp"
 
 #include <algorithm>
@@ -31,6 +32,25 @@ bool narrowSignature(const CFunctionAbi& abi) {
     for (const auto& t : abi.paramTypes)
         if (narrow(t)) return true;
     return false;
+}
+
+// Log 219: 64-bit spellings in a scalar signature. The header lists the
+// unsigned ones (`wideu=`, inputs zero-extended) and a 64-bit result
+// (`wideret=1`), so the scripts' typed wrappers call like CompiledTimer.
+bool wideSpelling(const std::string& t) {
+    static const std::set<std::string> w = {"size_t", "ssize_t", "int64_t", "uint64_t", "ptrdiff_t", "intptr_t", "uintptr_t"};
+    return w.count(t) || t.find("long") != std::string::npos;
+}
+std::string wideHeader(const CFunctionAbi& abi) {
+    if (!abi.wide32 || abi.kind != CFunctionAbi::Kind::Scalars) return "";
+    std::string u;
+    for (size_t k = 0; k < abi.paramTypes.size(); ++k) {
+        const std::string& t = abi.paramTypes[k];
+        if (wideSpelling(t) && (t[0] == 'u' || t == "size_t")) u += (u.empty() ? "" : ",") + std::to_string(k);
+    }
+    std::string out = u.empty() ? "" : " wideu=" + u;
+    if (abi.returnsValue && wideSpelling(abi.returnType)) out += " wideret=1";
+    return out;
 }
 
 }  // namespace
@@ -147,7 +167,7 @@ int runCImportTool(int argc, char** argv) {
         std::cout << "// " << imp.abi.name << ": abi=" << kindName(imp.abi.kind)
                   << " returns=" << (imp.abi.returnsValue ? "int" : "void")
                   << " params=" << imp.abi.params.size() << " vars=" << imp.abi.numVars
-                  << " size=" << imp.program->size() << (narrowSignature(imp.abi) ? " narrow=1" : "") << (needsAdapter(imp.abi) ? " adapter=1" : "") << (imp.abi.wide32 ? " wide32=1" : "") << "\n";
+                  << " size=" << imp.program->size() << (narrowSignature(imp.abi) ? " narrow=1" : "") << (needsAdapter(imp.abi) ? " adapter=1" : "") << (imp.abi.wide32 ? " wide32=1" : "") << wideHeader(imp.abi) << "\n";
         std::cout << printStmt(*imp.program);
         return 0;
     } catch (const CImportError& e) {

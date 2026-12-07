@@ -246,15 +246,27 @@ def linkable(src, func, out, new, signature=None, adapter=None):
     leaves the upper result bits undefined, so the target becomes `new_typed`
     and a wrapper `new` with the int signature calls it with C's conversions."""
     text = open(src).read()
+    # Log 219: code kept by the census uses `bool` without its <stdbool.h>.
+    if re.search(r"\bbool\b", text) and not re.search(r"typedef[^;]*\bbool\s*;|#\s*define\s+bool\b|#\s*include\s*<stdbool\.h>", text):
+        text = "#include <stdbool.h>\n" + text
     # `inline` goes too: a plain C99 `inline` definition emits no symbol.
     text = re.sub(rf"\bstatic\s+(?:inline\s+)?((?:[A-Za-z_]\w*\s+)+\**\s*{func}\s*\()",
                   r"\1", text)
     flags = [f"-D{func}={new}"]
     if signature:
-        abi, returns, params = signature
+        abi, returns, params = signature[:3]
+        wide = signature[3] if len(signature) > 3 else None
         if abi == "scalars":
             ps = ", ".join(f"int a{i}" for i in range(params))
-            text += f"\nint {new}({ps}) {{ return {func}(" + ", ".join(f"a{i}" for i in range(params)) + "); }\n"
+            # Log 219: unsigned 64-bit parameters get the input zero-extended; a
+            # 64-bit result that does not fit 32 bits is flipped so it cannot match.
+            wideu, wideret = wide if wide else ((), False)
+            call = f"{func}(" + ", ".join(("(unsigned)" if i in wideu else "") + f"a{i}" for i in range(params)) + ")"
+            if wideret:
+                text += (f"\nint {new}({ps}) {{ long long r = (long long){call}; "
+                         "return (r == (int)r || r == (long long)(unsigned)r) ? (int)r : (int)r ^ 1; }\n")
+            else:
+                text += f"\nint {new}({ps}) {{ return {call}; }}\n"
         elif returns == "int":
             text += f"\nint {new}(int *a, int n) {{ return {func}(a, n); }}\n"
         else:
@@ -278,6 +290,8 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
         raise SystemExit(f"import failed: {head.stderr.strip()}")
     m = re.match(r"// (\w+): abi=(\w+) returns=(\w+) params=(\d+)", head.stdout)
     narrow = " narrow=1" in head.stdout.splitlines()[0]
+    hw = re.search(r" wideu=([\d,]+)", head.stdout.splitlines()[0])
+    wide = (tuple(int(k) for k in hw.group(1).split(",")) if hw else (), " wideret=1" in head.stdout.splitlines()[0])
     adapted = " adapter=1" in head.stdout.splitlines()[0]
     func, abi, returns, params = m.group(1), m.group(2), m.group(3), int(m.group(4))
     d = workdir or tempfile.mkdtemp(prefix="c_speedup_")
@@ -316,7 +330,7 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
     for src, new in ((original, "ref_fn"), (candidate, "cand_fn")):
         obj = os.path.join(d, new + ".o")
         src, flags = linkable(src, func, os.path.join(d, new + "_src.c"), new,
-                              (abi, returns, params) if narrow else None,
+                              (abi, returns, params, wide) if narrow else None,
                               adapter_text(algosearch, original, new, new + "_typed") if adapted else None)
         r = run(cc + flags + ["-c", src, "-o", obj])
         if r.returncode != 0:

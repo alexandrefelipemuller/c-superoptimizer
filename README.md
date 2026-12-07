@@ -155,9 +155,9 @@ candidates to review, not as verified rewrites.
 ## Limitations
 
 - **Coverage of real code is small.** Only 0.13–1% of functions in real code
-  bases import (Rosetta Code: 179 of 5,377). The main blockers are 64-bit
-  `long` parameters, `double`, string literals (mostly `printf`), array
+  bases import (Rosetta Code: 233 of 5,377). The main blockers are `double`, string literals (mostly `printf`), array
   parameters other than `int *a, int n`, and calls to functions in other files.
+  64-bit types are computed in 32 bits and refused where that is wrong.
 - **Platform:** gcc on x86-64 only.
 - **No end-to-end gain yet.** Gains on isolated functions or regions spliced
   into SQLite and libpng did not speed up the whole program, and winners
@@ -166,14 +166,13 @@ candidates to review, not as verified rewrites.
 
 ## Next steps
 
-1. **64-bit scalar parameters.** The most common blocker after `bool`
-   (about 200 Rosetta functions, 44 in TheAlgorithms). Functions that the
-   table and closed-form recipes target (perfect numbers, Fibonacci, sums)
-   exist in the held-out code but take `long` (log 217). Needs real 64-bit
-   semantics: the current `wide32` mode is valid only while values fit in
-   32 bits.
-2. **Search the 34 functions `bool` support unlocked** (log 218), with and
-   without recipes.
+1. **Real 64-bit semantics.** 64-bit parameters now import in `wide32`
+   mode (log 219: Rosetta 233, TheAlgorithms 63), but the gate refuses
+   functions whose values leave 32 bits (modular power, `mul_mod`, large
+   `gcd`, Fibonacci). A true 64-bit interpreter and emitter would admit them.
+2. **The `is_prime` loss** (log 219): with `--recipes --idiom-moves` the
+   search misses the control's 3.9x rewrite in 30 s. Check whether more time
+   or a recipe-first schedule recovers it.
 3. **Recipes for array functions**: sort, sum, max, search, `isSorted`. Only
    scalar functions use the catalog today.
 4. **Recipes inside a loop or region**, not only for the whole function.
@@ -187,7 +186,7 @@ candidates to review, not as verified rewrites.
 - [`docs/superopt.md`](docs/superopt.md) describes the design: semantics, the
   front end, the emitter, the search, timing, and the equivalence levels.
 - `docs/findings/` and `FINDINGS.md` hold the full experiment log
-  (sections 186–218), including negative results.
+  (sections 186–219), including negative results.
 - [`docs/ALGOSEARCH_README.md`](docs/ALGOSEARCH_README.md) describes the
   underlying search framework.
 
