@@ -65,6 +65,12 @@ public:
 
     bool word64() const override { return abi_.word64; }
 
+    // Log 221b: one input array of a word64 scalar call whose 64-bit
+    // arguments are related (equal, off by one, a multiple of each other,
+    // shifted) or 64-bit edges, so that rare branches such as n % d == 0 with
+    // d >= 2^32 are exercised. Empty when the call has no 64-bit parameter.
+    std::vector<int> structuredWide(class Random& rng) const;
+
 private:
     std::vector<Instance> toInstances(const std::vector<std::vector<int>>& inputs) const;
     std::vector<std::vector<int>> scalarGrid(int lo, int hi) const;

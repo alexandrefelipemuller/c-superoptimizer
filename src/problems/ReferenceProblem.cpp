@@ -71,6 +71,48 @@ std::vector<int> ReferenceProblem::expandArgs(const std::vector<int>& args, Rand
     });
 }
 
+std::vector<int> ReferenceProblem::structuredWide(Random& rng) const {
+    if (!abi_.word64 || abi_.kind != CFunctionAbi::Kind::Scalars) return {};
+    bool anyWide = false;
+    for (int s : abi_.paramSlots) anyWide |= s == 2;
+    if (!anyWide) return {};
+    auto u64 = [&] { return static_cast<unsigned long long>(rng.engine()()); };
+    auto edge = [&]() -> unsigned long long {
+        static const unsigned long long e[] = {0ULL, 1ULL, ~0ULL, 2ULL, 1ULL << 31, 1ULL << 32, (1ULL << 32) - 1,
+                                               (1ULL << 32) + 1, 1ULL << 63, (1ULL << 63) - 1, (1ULL << 63) + 1};
+        switch (rng.uniformInt(0, 4)) {
+            case 0: return e[rng.uniformInt(0, static_cast<int>(sizeof e / sizeof e[0]) - 1)];
+            case 1: return 1ULL << rng.uniformInt(0, 63);
+            case 2: return u64() >> rng.uniformInt(0, 63);  // any magnitude
+            case 3: return static_cast<unsigned long long>(static_cast<long long>(rng.uniformInt(-1000, 1000)));
+            default: return u64();
+        }
+    };
+    unsigned long long base = edge();
+    std::vector<int> out;
+    for (size_t i = 0; i < abi_.params.size(); ++i) {
+        bool wide = i < abi_.paramSlots.size() && abi_.paramSlots[i] == 2;
+        if (!wide) {
+            out.push_back(rng.chance(0.5) ? static_cast<int>(edge()) : rng.uniformInt(-1000, 1000));
+            continue;
+        }
+        unsigned long long v;
+        switch (rng.uniformInt(0, 6)) {
+            case 0: v = base; break;
+            case 1: v = base + static_cast<unsigned long long>(static_cast<long long>(rng.uniformInt(-2, 2))); break;
+            case 2: v = base * static_cast<unsigned long long>(static_cast<long long>(rng.uniformInt(-9, 9))); break;
+            case 3: v = base * static_cast<unsigned long long>(static_cast<unsigned>(rng.engine()())); break;
+            case 4: v = base << rng.uniformInt(0, 63); break;
+            case 5: v = base >> rng.uniformInt(0, 63); break;
+            default: v = edge(); break;
+        }
+        out.push_back(static_cast<int>(static_cast<unsigned>(v)));
+        out.push_back(static_cast<int>(static_cast<unsigned>(v >> 32)));
+    }
+    while (out.size() < static_cast<size_t>(abi_.inputSlots)) out.push_back(0);
+    return out;
+}
+
 std::vector<std::vector<int>> ReferenceProblem::expandAll(std::vector<std::vector<int>> in, Random* rng,
                                                           double bigHigh) const {
     for (auto& a : in) a = expandArgs(a, rng, bigHigh);
@@ -218,7 +260,11 @@ std::vector<Instance> ReferenceProblem::generateInstances(int level) const {
         for (auto& a : args) a = rng.uniformInt(-m, m);
         inputs.push_back(args);
     }
-    return toInstances(expandAll(std::move(inputs), &rng, level >= 8 ? 0.25 : 0.0));
+    inputs = expandAll(std::move(inputs), &rng, level >= 8 ? 0.25 : 0.0);
+    if (level >= 8)  // log 221b: related 64-bit arguments
+        for (int i = 0; i < instancesPerLevel / 2; ++i)
+            if (auto w = structuredWide(rng); !w.empty()) inputs.push_back(std::move(w));
+    return toInstances(inputs);
 }
 
 std::string ReferenceProblem::describeLevel(int level) const {
@@ -249,7 +295,10 @@ std::vector<Instance> ReferenceProblem::generateAdversarialInstances(int level) 
                                 : rng.uniformInt(INT_MIN, INT_MAX);
         inputs.push_back(args);
     }
-    return toInstances(expandAll(std::move(inputs), &rng, 0.5));
+    inputs = expandAll(std::move(inputs), &rng, 0.5);
+    for (int i = 0; i < 40; ++i)  // log 221b: related 64-bit arguments
+        if (auto w = structuredWide(rng); !w.empty()) inputs.push_back(std::move(w));
+    return toInstances(inputs);
 }
 
 std::vector<std::vector<int>> ReferenceProblem::exhaustiveInputs(int n) const {

@@ -1288,8 +1288,16 @@ SuperoptResult Superoptimizer::run() {
                     default: x = r.uniformInt(-1000, 1000); break;
                 }
             }
-            long steps = problem_.referenceSteps(in);
-            if (steps >= 0 && !agrees(p, in, stepBudget(steps), o)) return true;
+            // Log 221b: word64 calls get their high words (random, or the
+            // sign) and, every other input, related 64-bit arguments.
+            std::vector<int> full = abiExpandArgs(abi, in, [&](int& hi) {
+                if (r.chance(0.5)) hi = static_cast<int>(r.engine()());
+                return true;
+            });
+            if (abi.word64 && (i & 1))
+                if (auto w = problem_.structuredWide(r); !w.empty()) full = std::move(w);
+            long steps = problem_.referenceSteps(full);
+            if (steps >= 0 && !agrees(p, full, stepBudget(steps), o)) return true;
         }
         return false;
     };

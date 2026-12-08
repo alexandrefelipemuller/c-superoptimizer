@@ -379,9 +379,13 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
         src, flags = linkable(src, func, os.path.join(d, new + "_src.c"), new,
                               (abi, returns, params, wide, word64) if (narrow or word64) else None,
                               adapter_text(algosearch, original, new, new + "_typed") if adapted else None)
-        r = run(cc + flags + ["-c", src, "-o", obj])
+        # Log 221b: size_t without its typedef; helpers shared by both objects.
+        r = run(cc + flags + ["-include", "stddef.h", "-c", src, "-o", obj])
         if r.returncode != 0:
             raise SystemExit(f"gcc failed on {src}: {r.stderr.strip()[:400]}")
+        r = run(["objcopy", "--wildcard", "--keep-global-symbol=" + new + "*", obj])
+        if r.returncode != 0:
+            raise SystemExit(f"objcopy failed on {obj}: {r.stderr.strip()[:400]}")
         objs.append(obj)
     results = []
     for order in (objs, objs[::-1]):
