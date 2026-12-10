@@ -92,7 +92,34 @@ int main(int argc, char **argv) {
 OPT_FLAGS = ["-O2"]
 
 
-def harness(abi, returns, params):
+def nslots(word64):
+    """Log 221: the input ints of a word64 scalar call (a 64-bit argument is two)."""
+    slots, wret = word64
+    return sum(slots) + (1 if wret and sum(slots) < 2 else 0)
+
+
+def wide_args(word64, at):
+    """The call's arguments from its input ints, `at(k)` naming int k."""
+    out, k = [], 0
+    for s_ in word64[0]:
+        out.append(f"(long long)(((unsigned long long)(unsigned){at(k + 1)} << 32) | (unsigned){at(k)})" if s_ == 2
+                   else at(k))
+        k += s_
+    return ", ".join(out)
+
+
+def harness(abi, returns, params, word64=None):
+    if abi == "scalars" and word64:
+        n = nslots(word64)
+        ps = ", ".join(f"int a{i}" for i in range(n))
+        args = ", ".join(f"data[off[i] + {k}]" for k in range(n))
+        return HARNESS % {
+            "protos": f"long long ref_fn({ps});\nlong long cand_fn({ps});",
+            "params": ps, "ret": "long long",
+            "noop_body": " ".join(f"(void)a{i};" for i in range(n)) + " return 0;",
+            "call": f"            acc += fn({args});",
+            "check": f"        if (ref_fn({args}) != cand_fn({args})) mismatches++;",
+        }
     if abi == "scalars":
         ps = ", ".join(f"int a{i}" for i in range(params))
         args = ", ".join(f"data[off[i] + {k}]" for k in range(params))
@@ -165,7 +192,9 @@ int main(int argc, char **argv) {
 """
 
 
-def _call(abi, returns, params):
+def _call(abi, returns, params, word64=None):
+    if abi == "scalars" and word64:
+        return "            acc += fn(" + wide_args(word64, lambda k: f"data[off[i] + {k}]") + ");"
     if abi == "scalars":
         return "            acc += fn(" + ", ".join(f"data[off[i] + {k}]" for k in range(params)) + ");"
     copy = "            memcpy(buf, data + off[i], sizeof(int) * len[i]);\n"
@@ -174,7 +203,10 @@ def _call(abi, returns, params):
     return copy + "            fn(buf, len[i]); acc += buf[0];"
 
 
-def noop_source(abi, returns, params):
+def noop_source(abi, returns, params, word64=None):
+    if abi == "scalars" and word64:
+        ps = ", ".join(f"long long a{i}" for i in range(len(word64[0])))
+        return f"static long long fn({ps}) {{ return " + " + ".join(f"a{i}" for i in range(len(word64[0]))) + "; }"
     if abi == "scalars":
         ps = ", ".join(f"int a{i}" for i in range(params))
         # the sum of the arguments, so the loop is not optimized away
@@ -184,7 +216,7 @@ def noop_source(abi, returns, params):
     return "static void fn(int *a, int n) { (void)a; (void)n; }"
 
 
-def measure_inline(func, abi, returns, params, original, candidate, kept, trials, d, adapter=None):
+def measure_inline(func, abi, returns, params, original, candidate, kept, trials, d, adapter=None, word64=None):
     """Each function compiled into the timing loop's own translation unit, renamed to fn
     (log 208d: to fn_typed behind the int adapter fn, for a struct signature)."""
     cc = ["gcc", *OPT_FLAGS, "-fwrapv", "-w", "-falign-functions=64", "-falign-loops=64"]
@@ -192,12 +224,12 @@ def measure_inline(func, abi, returns, params, original, candidate, kept, trials
     tail = "\n" + adapter if adapter else ""
     sources = [re.sub(rf"\b{func}\b", target, open(original).read()) + tail,
                re.sub(rf"\b{func}\b", target, open(candidate).read()) + tail,
-               noop_source(abi, returns, params)]
+               noop_source(abi, returns, params, word64)]
     exes = []
     for name, src in zip(("ref", "cand", "noop"), sources):
         c = os.path.join(d, f"inline_{name}.c")
         with open(c, "w") as f:
-            f.write(INLINE % {"source": src, "call": _call(abi, returns, params)})
+            f.write(INLINE % {"source": src, "call": _call(abi, returns, params, word64)})
         exe = os.path.join(d, f"inline_{name}")
         r = run(cc + [c, "-o", exe])
         if r.returncode != 0:
@@ -214,11 +246,19 @@ def measure_inline(func, abi, returns, params, original, candidate, kept, trials
     return max(med[0] - med[2], 1e-3), max(med[1] - med[2], 1e-3), med[2]
 
 
-def gen_inputs(abi, params, n, rng):
+def gen_inputs(abi, params, n, rng, word64=None):
     lines = []
     for _ in range(n):
         if abi == "scalars":
             vals = [rng.randint(-64, 64) if rng.random() < 0.3 else rng.randint(INT_MIN, INT_MAX) for _ in range(params)]
+            if word64:
+                # log 221: a 64-bit argument as (low, high): its sign, or half the time a random word
+                full = []
+                for v, k in zip(vals, word64[0]):
+                    full.append(v)
+                    if k == 2:
+                        full.append(rng.randint(INT_MIN, INT_MAX) if rng.random() < 0.5 else (-1 if v < 0 else 0))
+                vals = full + [0] * (nslots(word64) - len(full))
         else:
             vals = [rng.randint(-50, 50) for _ in range(rng.randint(16, 64))]
         lines.append(" ".join(map(str, vals)))
@@ -256,7 +296,12 @@ def linkable(src, func, out, new, signature=None, adapter=None):
     if signature:
         abi, returns, params = signature[:3]
         wide = signature[3] if len(signature) > 3 else None
-        if abi == "scalars":
+        word64 = signature[4] if len(signature) > 4 else None
+        if abi == "scalars" and word64:
+            # Log 221: the wrapper rebuilds each 64-bit argument from two ints.
+            ps = ", ".join(f"int a{i}" for i in range(nslots(word64)))
+            text += f"\nlong long {new}({ps}) {{ return (long long){func}({wide_args(word64, lambda k: f'a{k}')}); }}\n"
+        elif abi == "scalars":
             ps = ", ".join(f"int a{i}" for i in range(params))
             # Log 219: unsigned 64-bit parameters get the input zero-extended; a
             # 64-bit result that does not fit 32 bits is flipped so it cannot match.
@@ -293,6 +338,8 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
     hw = re.search(r" wideu=([\d,]+)", head.stdout.splitlines()[0])
     wide = (tuple(int(k) for k in hw.group(1).split(",")) if hw else (), " wideret=1" in head.stdout.splitlines()[0])
     adapted = " adapter=1" in head.stdout.splitlines()[0]
+    hs = re.search(r" word64=1 slots=([\d,]+)", head.stdout.splitlines()[0])
+    word64 = (tuple(int(k) for k in hs.group(1).split(",")), " wret=1" in head.stdout.splitlines()[0]) if hs else None
     func, abi, returns, params = m.group(1), m.group(2), m.group(3), int(m.group(4))
     d = workdir or tempfile.mkdtemp(prefix="c_speedup_")
     os.makedirs(d, exist_ok=True)
@@ -305,7 +352,7 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
         # A given workload (log 194): one input per line, in --eval format.
         inputs = [l.strip() for l in open(inputs_file) if l.strip()]
     else:
-        inputs = gen_inputs(abi, params, n_inputs * 2, rng)
+        inputs = gen_inputs(abi, params, n_inputs * 2, rng, word64)
     with open(os.path.join(d, "inputs.txt"), "w") as f:
         f.write("\n".join(inputs) + "\n")
     ev = run([algosearch, "c-import", original, "--eval", os.path.join(d, "inputs.txt"), "--step-limit", "1000000"])
@@ -318,11 +365,11 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
     if inline:
         adapter = adapter_text(algosearch, original, "fn", "fn_typed") if adapted else None
         ref_ns, cand_ns, noop = measure_inline(func, abi, returns, params, original, candidate, kept, trials, d,
-                                               adapter)
+                                               adapter, word64)
         return {"func": func, "inputs": len(kept), "ref_ns": ref_ns, "cand_ns": cand_ns, "speedup": ref_ns / cand_ns,
                 "mismatches": 0, "overhead_ns": noop, "order_speedups": [ref_ns / cand_ns] * 2}
     with open(os.path.join(d, "harness.c"), "w") as f:
-        f.write(harness(abi, returns, params))
+        f.write(harness(abi, returns, params, word64))
     # Code placement alone moved the same loop by ~25% (log 188): align
     # functions and loops, and measure with both link orders.
     cc = ["gcc", *OPT_FLAGS, "-fwrapv", "-w", "-falign-functions=64", "-falign-loops=64"]
@@ -330,11 +377,15 @@ def measure(original, candidate, algosearch="./algosearch", n_inputs=None, trial
     for src, new in ((original, "ref_fn"), (candidate, "cand_fn")):
         obj = os.path.join(d, new + ".o")
         src, flags = linkable(src, func, os.path.join(d, new + "_src.c"), new,
-                              (abi, returns, params, wide) if narrow else None,
+                              (abi, returns, params, wide, word64) if (narrow or word64) else None,
                               adapter_text(algosearch, original, new, new + "_typed") if adapted else None)
-        r = run(cc + flags + ["-c", src, "-o", obj])
+        # Log 221b: size_t without its typedef; helpers shared by both objects.
+        r = run(cc + flags + ["-include", "stddef.h", "-c", src, "-o", obj])
         if r.returncode != 0:
             raise SystemExit(f"gcc failed on {src}: {r.stderr.strip()[:400]}")
+        r = run(["objcopy", "--wildcard", "--keep-global-symbol=" + new + "*", obj])
+        if r.returncode != 0:
+            raise SystemExit(f"objcopy failed on {obj}: {r.stderr.strip()[:400]}")
         objs.append(obj)
     results = []
     for order in (objs, objs[::-1]):

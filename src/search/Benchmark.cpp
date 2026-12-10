@@ -69,6 +69,7 @@ bool verifyGeneralization(const Problem& problem, const Stmt& program, long step
                            bool seedRecursionBounds) {
     Interpreter interp(stepLimit, /*maxRecursionDepth=*/200, seedRecursionBounds);
     interp.setWrapArithmetic(problem.wrapArithmetic());
+    interp.setWord64(problem.word64());
     // Exhaustive small-n check first (see Problem::exhaustiveInputs): every
     // input the problem can enumerate, not a sample from its generator.
     for (int n = 1;; ++n) {
@@ -123,6 +124,7 @@ std::vector<TimingPoint> timeProgram(const Problem& problem, const Stmt& program
                                       bool seedRecursionBounds) {
     Interpreter interp(stepLimit, /*maxRecursionDepth=*/200, seedRecursionBounds);
     interp.setWrapArithmetic(problem.wrapArithmetic());
+    interp.setWord64(problem.word64());
     std::vector<TimingPoint> out;
     for (int n : sizes) {
         Instance inst = problem.generateBenchmarkInstance(n, /*seed=*/12345);

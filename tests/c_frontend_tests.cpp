@@ -18,6 +18,7 @@ namespace {
 std::vector<int> runImport(const CImport& imp, const std::vector<int>& args, bool& ok) {
     Interpreter interp(1'000'000);
     interp.setWrapArithmetic(true);
+    interp.setWord64(imp.abi.word64);
     std::vector<int> out;
     ok = interp.run(*imp.program, args, imp.abi.numVars, out) == RunStatus::COMPLETED;
     return ok ? abiResult(imp.abi, out) : std::vector<int>{};
@@ -68,6 +69,38 @@ TEST(interpreter_mul_overflow_is_error_by_default_and_wraps_when_enabled) {
     div->body.push_back(makeAssignArray(makeIntConst(0), makeBinOp(ExprKind::Div, makeArrayAccess(makeIntConst(0)),
                                                                    makeIntConst(-1))));
     CHECK(wrap.run(*div, {INT_MIN}, 1, out) == RunStatus::RUNTIME_ERROR);
+}
+
+TEST(interpreter_word64_scalars_are_64_bit_and_array_stays_int) {
+    // v1 = a[0] * a[1]; a[0] = v1 (low 32 bits); a[1] = v1 >> 32 (high 32 bits)
+    auto block = makeBlock();
+    block->body.push_back(makeAssign(1, makeBinOp(ExprKind::Mul, makeArrayAccess(makeIntConst(0)),
+                                                  makeArrayAccess(makeIntConst(1)))));
+    block->body.push_back(makeAssignArray(makeIntConst(0), makeVar(1)));
+    block->body.push_back(makeAssignArray(makeIntConst(1), makeBinOp(ExprKind::Shr, makeVar(1), makeIntConst(32))));
+    std::vector<int> out;
+    Interpreter w32(1000);
+    CHECK(w32.run(*block, {INT_MAX, 4}, 2, out) == RunStatus::RUNTIME_ERROR);  // 32-bit: overflow, shift 32
+    Interpreter w64(1000);
+    w64.setWord64(true);
+    CHECK(w64.run(*block, {INT_MAX, 4}, 2, out) == RunStatus::COMPLETED);
+    long long p = static_cast<long long>(INT_MAX) * 4;
+    CHECK_EQ(out[0], static_cast<int>(static_cast<uint32_t>(p)));
+    CHECK_EQ(out[1], static_cast<int>(p >> 32));
+    // shifts take 0..63; 64 is still an error
+    auto sh = makeBlock();
+    sh->body.push_back(makeAssignArray(makeIntConst(0), makeBinOp(ExprKind::Shl, makeArrayAccess(makeIntConst(0)),
+                                                                  makeIntConst(64))));
+    CHECK(w64.run(*sh, {1}, 1, out) == RunStatus::RUNTIME_ERROR);
+    // 64-bit multiply overflow: error by default, wraps when enabled
+    auto sq = makeBlock();
+    sq->body.push_back(makeAssign(1, makeBinOp(ExprKind::Shl, makeArrayAccess(makeIntConst(0)), makeIntConst(40))));
+    sq->body.push_back(makeAssign(1, makeBinOp(ExprKind::Mul, makeVar(1), makeVar(1))));
+    sq->body.push_back(makeAssignArray(makeIntConst(0), makeVar(1)));
+    CHECK(w64.run(*sq, {1}, 2, out) == RunStatus::RUNTIME_ERROR);
+    w64.setWrapArithmetic(true);
+    CHECK(w64.run(*sq, {1}, 2, out) == RunStatus::COMPLETED);
+    CHECK_EQ(out[0], 0);
 }
 
 TEST(c_import_scalar_function_matches_native_popcount) {
@@ -149,7 +182,7 @@ TEST(c_import_rejects_constructs_outside_the_subset) {
     CHECK(rejects("int f(int x) { return g(x); }"));
     CHECK(rejects("int f(int *a, int n) { int x = 0; int *p = &x; return *p; }"));  // pointer to a local
     CHECK(rejects("int f(int x) { int y = x++; return y; }"));
-    CHECK(importCFunction("int f(int x) { long y = x; return y; }").abi.wide32);  // log 210: modelled in 32 bits
+    CHECK(importCFunction("int f(int x) { long y = x; return y; }").abi.word64);  // log 221: real 64-bit
     CHECK(rejects("#define SQ(x) ((x) * (x))\nint f(int x) { return SQ(x); }"));  // function-like macro
     CHECK(rejects("#if 1\nint f(int x) { return x; }\n#endif"));
     CHECK(rejects("int f(int x) { return x; } int g(int x) { return x; }"));  // ambiguous without a name
@@ -271,10 +304,15 @@ TEST(c_import_unsigned_compares_shifts_literals_and_helpers) {
     bool ok = true;
     runImport(shift, {-1, 32}, ok);
     CHECK(!ok);
-    CHECK(importCFunction("int f(int x) { return (unsigned long)x; }").abi.wide32);  // log 210
+    CHECK(importCFunction("int f(int x) { return (unsigned long)x; }").abi.word64);  // log 221
     CHECK(rejects("int f(unsigned *a, int n) { return a[0]; }"));
-    CHECK(rejects("int f(int x) { return x + 1UL; }"));
-    CHECK(rejects("int f(int x) { return x < 3000000000; }"));  // a long in C
+    // Log 221: 64-bit literals are long (or unsigned long) as in C.
+    CImport big = importCFunction("int f(int x) { return x < 3000000000; }");
+    CHECK(big.abi.word64);
+    for (int x : scalarValues) CHECK_EQ(runImport(big, {x}, ok).at(0), 1);
+    CImport ul = importCFunction("int f(int x) { return x + 1UL > 5; }");  // x converts to unsigned long
+    CHECK_EQ(runImport(ul, {-1}, ok).at(0), 0);  // 2^64 - 1 + 1 wraps to 0
+    CHECK_EQ(runImport(ul, {-2}, ok).at(0), 1);
 }
 
 TEST(c_import_unsigned_division_and_remainder_match_native) {
@@ -535,23 +573,101 @@ TEST(c_import_byte_buffers_load_converted_and_store_truncated) {
                          "(unsigned char)a[k_]; return f(b_, n); }\n"));
 }
 
-TEST(c_import_models_64_bit_lengths_in_32_bits_and_says_so) {
+TEST(c_import_word64_lengths_and_parameters) {
     bool ok = false;
-    CImport s = importCFunction("unsigned long f(const unsigned char *p, size_t len) { unsigned long h = 0;"
-                                " for (size_t i = 0; i < len; i++) h = h * 33 + p[i]; return h; }");
-    CHECK(s.abi.wide32);
+    // Log 221: an array function with a 64-bit length and an int result.
+    CImport s = importCFunction("int f(const int *a, size_t len) { int h = 0;"
+                                " for (size_t i = 0; i < len; i++) h = h * 33 + a[i]; return h; }");
+    CHECK(s.abi.word64);
     CHECK_EQ(runImport(s, {1, 2}, ok)[0], 35);
     std::string c = emitCFunction(*s.program, s.abi);
-    CHECK(c.find("unsigned long f(const unsigned char *p, size_t len)") != std::string::npos);
-    CHECK(c.find("#include <stddef.h>") != std::string::npos);
-    CHECK(!importCFunction("int f(const int *a, int n) { return n; }").abi.wide32);
-    // Log 219: 64-bit scalar parameters import under the same assumption.
+    CHECK(c.find("size_t len)") != std::string::npos);
+    CHECK(c.find("long long v0") != std::string::npos);
+    CHECK(!importCFunction("int f(const int *a, int n) { return n; }").abi.word64);
+    // A 64-bit result of an array function is refused (no room for two ints).
+    CHECK(rejects("unsigned long f(const unsigned char *p, size_t len) { return len; }"));
+    // Scalars: a 64-bit parameter takes two ints (low, high); so does the result.
     CImport w = importCFunction("long f(long x, unsigned long y) { return x + (long)(y >> 1); }");
-    CHECK(w.abi.wide32);
-    CHECK_EQ(runImport(w, {5, 8}, ok)[0], 9);
+    CHECK(w.abi.word64 && w.abi.returnWide);
+    CHECK_EQ(w.abi.inputSlots, 4);
+    auto r = runImport(w, {5, 0, 8, 0}, ok);
+    CHECK(ok && r.size() == 2 && r[0] == 9 && r[1] == 0);
+    r = runImport(w, {0, 1, 0, 0}, ok);  // x = 2^32
+    CHECK(ok && r[0] == 0 && r[1] == 1);
     CHECK(emitCFunction(*w.program, w.abi).find("long f(long x, unsigned long y)") != std::string::npos);
     CHECK(rejects("void f(unsigned char *p, int n) { p[0] = 1; }"));                      // byte write-back
     CHECK(rejects("int f(const unsigned char *p, int n) { const int *q = 0; return n; }"));  // other element type
+}
+
+namespace {
+
+// The input array for 64-bit arguments (low, high) per the ABI's slots.
+std::vector<int> slotsFor(const CFunctionAbi& abi, const std::vector<long long>& args) {
+    std::vector<int> in;
+    for (size_t k = 0; k < args.size(); ++k) {
+        in.push_back(static_cast<int>(static_cast<uint32_t>(args[k])));
+        if (abi.paramSlots[k] == 2) in.push_back(static_cast<int>(static_cast<uint64_t>(args[k]) >> 32));
+    }
+    while (in.size() < static_cast<size_t>(abi.inputSlots)) in.push_back(0);
+    return in;
+}
+
+const std::vector<long long> wideValues = {0, 1, -1, 7, -12345, INT_MAX, INT_MIN, 0xFFFFFFFFLL, 0x80000000LL,
+                                           1LL << 40, -(1LL << 40) + 3, LLONG_MAX, LLONG_MIN, 0x123456789ABCDEFLL};
+
+}  // namespace
+
+// Log 221: word64 imports against the same arithmetic in C++ (unsigned
+// wraparound where C would overflow), on values that do not fit in 32 bits.
+TEST(c_import_word64_matches_native_64_bit_arithmetic) {
+    using u64 = unsigned long long;
+    using i64 = long long;
+    struct Case {
+        const char* src;
+        std::function<u64(i64, i64)> native;  // the result's bits (a 32-bit result: its low 32)
+    };
+    std::vector<Case> cases = {
+        {"long f(long a, long b) { return a * b + (a >> 3) - b / 7; }",
+         [](i64 a, i64 b) { return u64(a) * u64(b) + u64(a >> 3) - u64(b / 7); }},
+        {"unsigned long f(unsigned long a, unsigned long b) { return (a / (b | 1)) ^ (a % (b | 1)) ^ (a >> (b & 63)) ^ (a < b); }",
+         [](i64 x, i64 y) { u64 a = u64(x), b = u64(y); return (a / (b | 1)) ^ (a % (b | 1)) ^ (a >> (b & 63)) ^ u64(a < b); }},
+        {"long f(int x, long y) { int t = x * 3 + 1; unsigned u = x; return y + t + u; }",
+         [](i64 x, i64 y) { int xi = int(x); int t = int(unsigned(xi) * 3u + 1u); unsigned u = unsigned(xi); return u64(y) + u64(i64(t)) + u64(u); }},
+        {"int f(int x, long y) { int z = x * x; return z + (int)y; }",
+         [](i64 x, i64 y) { unsigned z = unsigned(int(x)) * unsigned(int(x)); return u64(i64(int(z + unsigned(int(y))))); }},
+        {"unsigned f(unsigned a, long y) { return a / 3u + (a >> 1) + (a < 5u) + (unsigned)y; }",
+         [](i64 x, i64 y) { unsigned a = unsigned(int(x)); return u64(a / 3u + (a >> 1) + unsigned(a < 5u) + unsigned(y)); }},
+        {"long f(long x, long y) { return x * 1000000007L + 0x7FFFFFFFFFFFFFFF + (y > 3000000000); }",
+         [](i64 x, i64 y) { return u64(x) * 1000000007ULL + 0x7FFFFFFFFFFFFFFFULL + u64(y > 3000000000LL); }},
+        {"int f(long x, long y) { unsigned char c = x; short s = y; return c + s; }",
+         [](i64 x, i64 y) { return u64(i64(int(static_cast<unsigned char>(x)) + int(static_cast<short>(y)))); }},
+        {"long f(int x, unsigned y) { return x > 0 ? (long)x : y; }",
+         [](i64 x, i64 y) { return int(x) > 0 ? u64(i64(int(x))) : u64(unsigned(int(y))); }},
+        {"unsigned long f(unsigned long x, int k) { unsigned long r = 0; while (x) { r += x & 1; x >>= 1; } return r << (k & 31); }",
+         [](i64 x, i64 k) { return u64(__builtin_popcountll(u64(x))) << (int(k) & 31); }},
+    };
+    for (const auto& c : cases) {
+        CImport imp = importCFunction(c.src);
+        CHECK(imp.abi.word64);
+        for (i64 a : wideValues)
+            for (i64 b : wideValues) {
+                // a 32-bit parameter receives the low 32 bits of the value, as C converts it
+                i64 ca = imp.abi.paramSlots[0] == 2 ? a : i64(int(a));
+                i64 cb = imp.abi.paramSlots[1] == 2 ? b : i64(int(b));
+                bool ok = false;
+                auto r = runImport(imp, slotsFor(imp.abi, {ca, cb}), ok);
+                u64 want = c.native(ca, cb);
+                u64 got = imp.abi.returnWide && r.size() == 2
+                              ? (u64(uint32_t(r[1])) << 32) | uint32_t(r[0])
+                              : (r.empty() ? 0 : u64(uint32_t(r[0])));
+                if (!imp.abi.returnWide) want = uint32_t(want);
+                CHECK(ok);
+                if (got != want) {
+                    std::cerr << c.src << " a=" << ca << " b=" << cb << " got " << got << " want " << want << "\n";
+                    CHECK(got == want);
+                }
+            }
+    }
 }
 
 // Log 218: `_Bool` / `bool` convert any value to 0 or 1; `true` and `false` are 1 and 0.

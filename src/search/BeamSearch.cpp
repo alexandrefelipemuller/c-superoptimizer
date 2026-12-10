@@ -414,6 +414,7 @@ std::vector<SolutionRecord> BeamSearch::run(std::vector<Program>* outPrograms) {
     Random rng(config_.seed);
     Interpreter interp(config_.stepLimit, config_.maxRecursionDepth, config_.genConfig.recursionCallBias > 0.0);
     interp.setWrapArithmetic(problem_.wrapArithmetic());
+    interp.setWord64(problem_.word64());
     Dedup dedup;
 
     std::vector<CandidateRecord> beam;
@@ -500,6 +501,7 @@ std::vector<SolutionRecord> BeamSearch::run(std::vector<Program>* outPrograms) {
     std::map<int, std::vector<Instance>> probeCache;
     Interpreter probeInterp(config_.stepLimit * 50, config_.maxRecursionDepth, config_.genConfig.recursionCallBias > 0.0);
     probeInterp.setWrapArithmetic(problem_.wrapArithmetic());
+    probeInterp.setWord64(problem_.word64());
     long profileBonusesGiven = 0;
 
     int debugBestPrinted = -1;

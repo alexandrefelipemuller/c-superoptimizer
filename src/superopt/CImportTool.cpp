@@ -42,6 +42,15 @@ bool wideSpelling(const std::string& t) {
     return w.count(t) || t.find("long") != std::string::npos;
 }
 std::string wideHeader(const CFunctionAbi& abi) {
+    // Log 221: word64 scalars: the input ints per parameter (`slots=1,2`, a
+    // 64-bit argument as low then high) and a 64-bit result (`wret=1`: two
+    // ints, low then high, in --eval output).
+    if (abi.word64 && abi.kind == CFunctionAbi::Kind::Scalars) {
+        std::string sl;
+        for (int k : abi.paramSlots) sl += (sl.empty() ? "" : ",") + std::to_string(k);
+        return " word64=1 slots=" + sl + (abi.returnWide ? " wret=1" : "");
+    }
+    if (abi.word64) return " word64=1";
     if (!abi.wide32 || abi.kind != CFunctionAbi::Kind::Scalars) return "";
     std::string u;
     for (size_t k = 0; k < abi.paramTypes.size(); ++k) {
@@ -142,6 +151,7 @@ int runCImportTool(int argc, char** argv) {
             }
             Interpreter interp(stepLimit);
             interp.setWrapArithmetic(true);
+            interp.setWord64(imp.abi.word64);
             std::string line;
             std::vector<int> output;
             while (std::getline(in, line)) {
@@ -253,8 +263,13 @@ int runSuperoptTool(int argc, char** argv) {
                 std::vector<int> input;
                 long long v;
                 while (ls >> v) input.push_back(static_cast<int>(v));
-                bool ok = imp.abi.kind == CFunctionAbi::Kind::Scalars ? input.size() == imp.abi.params.size()
-                                                                       : !input.empty();
+                // log 221: word64 lines give one value per parameter (expanded
+                // with the sign as high word) or the full input array
+                if (imp.abi.word64 && imp.abi.kind == CFunctionAbi::Kind::Scalars &&
+                    input.size() == imp.abi.params.size() && input.size() != static_cast<size_t>(imp.abi.inputSlots))
+                    input = abiExpandArgs(imp.abi, input);
+                size_t want = imp.abi.word64 ? static_cast<size_t>(imp.abi.inputSlots) : imp.abi.params.size();
+                bool ok = imp.abi.kind == CFunctionAbi::Kind::Scalars ? input.size() == want : !input.empty();
                 if (!ok) {
                     std::cerr << workloadPath << ": an input does not match the signature: " << line << "\n";
                     return 1;
@@ -270,7 +285,7 @@ int runSuperoptTool(int argc, char** argv) {
         // Inputs on which the reference needs more than 1M steps are outside
         // the domain the result is checked on (docs/superopt.md).
         ReferenceProblem problem(std::move(imp), vars, cfg.seed, 1'000'000);
-        if (problem.abi().wide32) {
+        if (problem.abi().wide32 || problem.abi().word64) {
             // Log 210: 64-bit types are computed in 32 bits. Before searching,
             // the original (compiled, with its real types) must agree with the
             // emitted reference on the test inputs; otherwise the model is
@@ -281,16 +296,22 @@ int runSuperoptTool(int argc, char** argv) {
                 for (const auto& inst : problem.generateInstances(level))
                     if (problem.definesAnswer(inst.input)) inputs.push_back(inst.input);
             for (const auto& w : cfg.userWorkload) inputs.push_back(w);
+            // Log 221: kept for word64 as a check of the import itself.
             CompiledTimer gate(cfg.originalSource, problem.abi(), inputs, cfg.workDir + "/wide32");
             CompiledTimer::Check c = gate.check(emitCFunction(problem.referenceProgram(), problem.abi()));
             if (!c.ok) {
                 std::cerr << "wide32 gate could not run: " << c.error << "\n";
                 return 1;
             }
-            std::cout << "wide32_gate " << c.mismatches << " of " << c.inputs << " inputs differ\n";
+            std::cout << (problem.abi().word64 ? "word64_gate " : "wide32_gate ") << c.mismatches << " of " << c.inputs
+                      << " inputs differ\n";
             if (c.mismatches > 0) {
-                std::cerr << "the 32-bit model of the 64-bit types is wrong for this function (first input #"
-                          << c.firstBad << "); not superoptimized\n";
+                if (problem.abi().word64)
+                    std::cerr << "the imported program disagrees with the compiled original (first input #" << c.firstBad
+                              << "); not superoptimized\n";
+                else
+                    std::cerr << "the 32-bit model of the 64-bit types is wrong for this function (first input #"
+                              << c.firstBad << "); not superoptimized\n";
                 return 1;
             }
         }

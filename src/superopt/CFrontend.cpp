@@ -25,7 +25,8 @@ struct Token {
     std::string text;
     int line;
     long long value = 0;
-    bool isUnsigned = false;  // a Number of type unsigned int
+    bool isUnsigned = false;  // a Number of type unsigned int (or unsigned long)
+    bool isLong = false;      // log 221: a Number of a 64-bit type (long / unsigned long)
 };
 
 [[noreturn]] void failAt(int line, const std::string& what) {
@@ -225,21 +226,35 @@ std::vector<Token> lexWith(const std::string& src, Defines& defines) {
                 failAt(line, "bad integer literal " + text);
             }
             std::string suffix = text.substr(used);
-            if (!suffix.empty() && suffix != "u" && suffix != "U")
-                failAt(line, "integer literal suffix not supported: " + text);
-            // C's literal types, for 32-bit int: a `u` suffix makes it
-            // unsigned; an unsuffixed hex or octal literal that does not fit
-            // in int is unsigned; a decimal one would be long (rejected).
+            // Log 221: C's literal types on LP64. Suffixes u, l, ll in any case
+            // and order; an unsuffixed literal takes the first of int, (hex or
+            // octal: unsigned,) long, (hex or octal: unsigned long) that fits.
+            int ls = 0, us = 0;
+            for (char ch : suffix) {
+                if (ch == 'u' || ch == 'U') ++us;
+                else if (ch == 'l' || ch == 'L') ++ls;
+                else ls = 9;
+            }
+            if (us > 1 || ls > 2) failAt(line, "integer literal suffix not supported: " + text);
             bool radix = text.size() > 1 && text[0] == '0';
-            bool isUnsigned = !suffix.empty() || (radix && v > static_cast<unsigned long long>(INT_MAX));
-            if (v > 0xFFFFFFFFull) failAt(line, "integer literal does not fit in 32 bits: " + text);
-            // INT_MAX + 1 (decimal) is accepted only so that `-2147483648` can
-            // be written; the parser rejects it anywhere else.
-            if (!isUnsigned && v > static_cast<unsigned long long>(INT_MAX) + 1)
-                failAt(line, "integer literal does not fit in int: " + text);
+            bool isUnsigned = us > 0, isLong = ls > 0;
+            if (!isLong) {
+                if (isUnsigned) isLong = v > 0xFFFFFFFFull;
+                else if (v <= static_cast<unsigned long long>(INT_MAX)) {}
+                else if (radix && v <= 0xFFFFFFFFull) isUnsigned = true;
+                // INT_MAX + 1 (decimal) stays an int so that `-2147483648` can
+                // be written; the parser rejects it anywhere else.
+                else if (!radix && v == static_cast<unsigned long long>(INT_MAX) + 1) {}
+                else isLong = true;
+            }
+            if (isLong && !isUnsigned && v > static_cast<unsigned long long>(LLONG_MAX)) {
+                if (!radix) failAt(line, "integer literal does not fit in long: " + text);
+                isUnsigned = true;
+            }
             Token t{Tok::Number, text, line};
             t.value = static_cast<long long>(v);
             t.isUnsigned = isUnsigned;
+            t.isLong = isLong;
             out.push_back(t);
             continue;
         }
@@ -308,16 +323,33 @@ struct CType {
     int bits = 32;
     bool isUnsigned = false;
     std::string spelling = "int";  // as the emitter writes it (no <stdint.h> names)
-    bool wide = false;  // log 210: a 64-bit C type, modelled in 32 bits
+    bool wide = false;  // a 64-bit C type (bits == 64; log 221: real 64-bit semantics)
     bool narrow() const { return bits < 32; }
     bool promotedUnsigned() const { return bits == 32 && isUnsigned; }
     bool same(const CType& o) const { return bits == o.bits && isUnsigned == o.isUnsigned; }
 };
 
+// Log 221: the type of a lowered expression after promotion: 32 or 64 bits,
+// signed or unsigned. Narrow types promote to int (u false, w false).
+struct VT {
+    bool u = false;
+    bool w = false;
+};
+
+VT vtOf(const CType& t) { return VT{t.bits >= 32 && t.isUnsigned, t.bits == 64}; }
+
+// C's usual arithmetic conversions between two promoted types (LP64): a 64-bit
+// signed type holds every unsigned int, so it stays signed.
+VT commonType(VT a, VT b) {
+    if (a.w || b.w) return VT{(a.w && a.u) || (b.w && b.u), true};
+    return VT{a.u || b.u, false};
+}
+
 struct CExpr {
     std::string op;  // "num", "id", "index", unary "neg" "~" "!", binary C operator, "?:"
     long long value = 0;
     bool isUnsigned = false;  // "num": the literal's type
+    bool isLong = false;      // "num": a 64-bit literal (log 221)
     CType type;               // "cast": the target type
     std::string name;
     int line = 0;
@@ -444,7 +476,11 @@ struct Translator {
     // stored truncated, so the int array the harness passes reads like the
     // byte buffer the adapter builds from it.
     CType elemType;
-    bool wideUsed = false;  // log 210: a 64-bit type was modelled in 32 bits
+    bool wideUsed = false;  // a 64-bit type appears
+    // Log 221: the function (or a helper) uses a 64-bit type, so Mini-C runs
+    // on the word64 machine: scalars are 64-bit, and every 32-bit result is
+    // brought back to its 32-bit value (sign-extended) where it could leave it.
+    bool word64 = false;
 
     const Token& peek(size_t ahead = 0) const { return toks[std::min(pos + ahead, toks.size() - 1)]; }
     bool isPunct(const char* p, size_t ahead = 0) const {
@@ -494,7 +530,7 @@ struct Translator {
         // Log 210: 64-bit types are modelled in 32 bits (`wide`), under the
         // stated assumption that their values fit; the import header says so.
         auto wide = [&](bool u, const std::string& spelling) {
-            CType w = make(32, u, "int");
+            CType w = make(64, u, "long long");
             w.wide = true;
             w.spelling = spelling;
             wideUsed = true;
@@ -597,6 +633,7 @@ struct Translator {
                 if (!atIntType()) failAt(fl, "struct fields must be int or unsigned");
                 CType t = intType();
                 if (t.narrow()) failAt(fl, "struct fields narrower than 32 bits not supported (padding)");
+                if (t.wide) failAt(fl, "64-bit struct fields not supported");
                 for (;;) {
                     if (isPunct("*")) failAt(peek().line, "pointer fields not supported");
                     std::string f = ident();
@@ -659,15 +696,51 @@ struct Translator {
         auto it = varTypes.find(v);
         return it == varTypes.end() ? CType() : it->second;
     }
-    // A value converted to `t`: the same bits for 32-bit types; truncated to
-    // the low bits, zero- or sign-extended, for narrower ones.
-    static ExprPtr convert(ExprPtr x, const CType& t) {
-        if (!t.narrow()) return x;
+    // ---- log 221: 64-bit values on the word64 machine
+    // A 64-bit constant: an int constant when it fits, else built from its
+    // halves (gcc folds the expression back into one constant).
+    static ExprPtr k64(long long v) {
+        if (v >= INT_MIN && v <= INT_MAX) return makeIntConst(static_cast<int>(v));
+        int hi = static_cast<int>(v >> 32);
+        uint32_t lo = static_cast<uint32_t>(v);
+        ExprPtr e = makeBinOp(ExprKind::Shl, makeIntConst(hi), makeIntConst(32));
+        if (lo == 0) return e;
+        ExprPtr low = lo <= static_cast<uint32_t>(INT_MAX)
+                          ? makeIntConst(static_cast<int>(lo))
+                          : makeBinOp(ExprKind::BitOr, makeIntConst(static_cast<int>(lo & 0x7FFFFFFFu)),
+                                      makeBinOp(ExprKind::Shl, makeIntConst(1), makeIntConst(31)));
+        return makeBinOp(ExprKind::BitOr, std::move(e), std::move(low));
+    }
+    // The low 32 bits, sign-extended: the value a 32-bit C type holds.
+    static ExprPtr sext32(ExprPtr x) {
+        if (x->kind == ExprKind::IntConst) return x;
+        return makeBinOp(ExprKind::Shr, makeBinOp(ExprKind::Shl, std::move(x), makeIntConst(32)), makeIntConst(32));
+    }
+    // The low 32 bits, zero-extended: an unsigned int as a 64-bit value.
+    static ExprPtr zext32(ExprPtr x) {
+        if (x->kind == ExprKind::IntConst && x->intValue >= 0) return x;
+        if (x->kind == ExprKind::IntConst) return k64(static_cast<uint32_t>(x->intValue));
+        return makeBinOp(ExprKind::BitAnd, std::move(x), k64(0xFFFFFFFFLL));
+    }
+    // A promoted value of type `from` brought to the common type `to`.
+    static ExprPtr widen(ExprPtr x, VT from, VT to) {
+        if (to.w && !from.w && from.u) return zext32(std::move(x));
+        return x;
+    }
+
+    ExprPtr convert(ExprPtr x, const CType& t) const { return convert(std::move(x), VT{}, t); }
+    // A value of promoted type `from` converted to `t`: a 64-bit target keeps
+    // the value (an unsigned int is zero-extended); a 32-bit one keeps the low
+    // 32 bits; a narrower one truncates to its bits, zero- or sign-extended.
+    ExprPtr convert(ExprPtr x, VT from, const CType& t) const {
         if (t.bits == 1) {
             if (x->kind == ExprKind::IntConst) return makeIntConst(x->intValue != 0);
             return makeBinOp(ExprKind::Ne, std::move(x), makeIntConst(0));
         }
-        int shift = 32 - t.bits;
+        if (t.bits == 64) return !from.w && from.u ? zext32(std::move(x)) : std::move(x);
+        if (word64 && from.w && t.bits == 32) return sext32(std::move(x));
+        if (!t.narrow()) return x;
+        int shift = (word64 ? 64 : 32) - t.bits;
         if (x->kind == ExprKind::IntConst) {
             uint32_t low = static_cast<uint32_t>(x->intValue) & ((1u << t.bits) - 1);
             if (!t.isUnsigned && (low >> (t.bits - 1))) low |= ~((1u << t.bits) - 1);
@@ -781,6 +854,7 @@ struct Translator {
             e = node("num", t.line);
             e->value = t.value;
             e->isUnsigned = t.isUnsigned;
+            e->isLong = t.isLong;
             ++pos;
         } else if (t.kind == Tok::Ident) {
             e = node("id", t.line);
@@ -924,17 +998,23 @@ struct Translator {
     // Lowers a C expression to a pure Mini-C expression, appending to `pre`
     // the statements that must run first (short-circuit and ?: temporaries).
     ExprPtr lower(const CExpr& e, std::vector<StmtPtr>& pre) {
-        bool isUnsigned = false;
-        return lower(e, pre, isUnsigned);
+        VT t;
+        return lower(e, pre, t);
     }
 
-    // The same, also giving the expression's C type: int or unsigned (both
-    // 32 bits). Mini-C values are the int with the same bits; the type only
-    // changes ordered comparisons, `>>`, `/` and `%`.
-    ExprPtr lower(const CExpr& e, std::vector<StmtPtr>& pre, bool& isUnsigned) {
-        isUnsigned = false;
+    // The same, also giving the expression's promoted C type (log 221: VT).
+    // On the 32-bit machine Mini-C values are the int with the same bits; the
+    // type only changes ordered comparisons, `>>`, `/` and `%`. On the word64
+    // machine a 32-bit value is held sign-extended and a 64-bit one as is.
+    ExprPtr lower(const CExpr& e, std::vector<StmtPtr>& pre, VT& t) {
+        t = VT{};
         if (e.op == "num") {
-            isUnsigned = e.isUnsigned;
+            t.u = e.isUnsigned;
+            t.w = e.isLong;
+            if (t.w) {
+                if (!word64) failAt(e.line, "internal: a 64-bit literal outside word64 mode");
+                return k64(e.value);
+            }
             if (!e.isUnsigned && e.value > INT_MAX) failAt(e.line, "integer literal does not fit in int");
             return makeIntConst(static_cast<int>(static_cast<uint32_t>(e.value)));
         }
@@ -942,23 +1022,29 @@ struct Translator {
             if (ptrs.count(e.name)) failAt(e.line, "pointer '" + e.name + "' used as an integer");
             if ((e.name == "true" || e.name == "false") && !declared(e.name)) return makeIntConst(e.name == "true");
             int v = lookup(e.name, e.line);
-            isUnsigned = varType(v).promotedUnsigned();
+            t = vtOf(varType(v));
             return makeVar(v);
         }
-        if (e.op == "call") return inlineCall(e, pre, isUnsigned);
+        if (e.op == "call") return inlineCall(e, pre, t);
         if (e.op == "index" || e.op == "deref" || e.op == "field") {
-            ExprPtr a = scalarAddress(e, pre, isUnsigned);
+            bool u = false;
+            ExprPtr a = scalarAddress(e, pre, u);
+            t.u = u;
             if (e.op != "field" && elemType.narrow()) return convert(makeArrayAccess(std::move(a)), elemType);
             return makeArrayAccess(std::move(a));
         }
         if (e.op == "addr") failAt(e.line, "an address used as an integer");
         if (e.op == "cast") {
-            ExprPtr x = convert(lower(*e.kids[0], pre), e.type);
-            isUnsigned = e.type.promotedUnsigned();
-            return x;
+            VT from;
+            ExprPtr x = lower(*e.kids[0], pre, from);
+            t = vtOf(e.type);
+            return convert(std::move(x), from, e.type);
         }
-        if (e.op == "neg") return makeBinOp(ExprKind::Sub, makeIntConst(0), lower(*e.kids[0], pre, isUnsigned));
-        if (e.op == "~") return makeBinOp(ExprKind::BitXor, lower(*e.kids[0], pre, isUnsigned), makeIntConst(-1));
+        if (e.op == "neg") {
+            ExprPtr r = makeBinOp(ExprKind::Sub, makeIntConst(0), lower(*e.kids[0], pre, t));
+            return word64 && !t.w ? sext32(std::move(r)) : std::move(r);
+        }
+        if (e.op == "~") return makeBinOp(ExprKind::BitXor, lower(*e.kids[0], pre, t), makeIntConst(-1));
         if (e.op == "!") return makeBinOp(ExprKind::Eq, lower(*e.kids[0], pre), makeIntConst(0));
         if (e.op == "&&" || e.op == "||") {
             bool isAnd = e.op == "&&";
@@ -969,27 +1055,27 @@ struct Translator {
                 if (inner.empty())
                     return makeBinOp(isAnd ? ExprKind::BitAnd : ExprKind::BitOr, std::move(a), std::move(b));
             }
-            int t = newTemp();
-            pre.push_back(makeAssign(t, std::move(a)));
+            int tmp = newTemp();
+            pre.push_back(makeAssign(tmp, std::move(a)));
             std::vector<StmtPtr> body;
             ExprPtr b = truth(lower(*e.kids[1], body));
-            body.push_back(makeAssign(t, std::move(b)));
-            ExprPtr guard = isAnd ? makeVar(t) : makeBinOp(ExprKind::Eq, makeVar(t), makeIntConst(0));
+            body.push_back(makeAssign(tmp, std::move(b)));
+            ExprPtr guard = isAnd ? makeVar(tmp) : makeBinOp(ExprKind::Eq, makeVar(tmp), makeIntConst(0));
             pre.push_back(makeIf(std::move(guard), std::move(body)));
-            return makeVar(t);
+            return makeVar(tmp);
         }
         if (e.op == "?:") {
             ExprPtr c = lower(*e.kids[0], pre);
-            int t = newTemp();
+            int tmp = newTemp();
             std::vector<StmtPtr> thenBody, elseBody;
-            bool ux = false, uy = false;
-            ExprPtr x = lower(*e.kids[1], thenBody, ux);
-            thenBody.push_back(makeAssign(t, std::move(x)));
-            ExprPtr y = lower(*e.kids[2], elseBody, uy);
-            elseBody.push_back(makeAssign(t, std::move(y)));
+            VT tx, ty;
+            ExprPtr x = lower(*e.kids[1], thenBody, tx);
+            ExprPtr y = lower(*e.kids[2], elseBody, ty);
+            t = commonType(tx, ty);
+            thenBody.push_back(makeAssign(tmp, widen(std::move(x), tx, t)));
+            elseBody.push_back(makeAssign(tmp, widen(std::move(y), ty, t)));
             pre.push_back(makeIf(std::move(c), std::move(thenBody), std::move(elseBody)));
-            isUnsigned = ux || uy;
-            return makeVar(t);
+            return makeVar(tmp);
         }
         if (binaryKinds().find(e.op) == binaryKinds().end()) failAt(e.line, "operator '" + e.op + "' not supported");
         bool pa = isPointerExpr(*e.kids[0]), pb = isPointerExpr(*e.kids[1]);
@@ -1007,15 +1093,17 @@ struct Translator {
             ExprPtr d = makeBinOp(ExprKind::Sub, std::move(a), std::move(b));
             return ta.stride == 1 ? std::move(d) : makeBinOp(ExprKind::Div, std::move(d), makeIntConst(ta.stride));
         }
-        bool ua = false, ub = false;
-        ExprPtr a = lower(*e.kids[0], pre, ua);
-        ExprPtr b = lower(*e.kids[1], pre, ub);
-        return binary(e.op, std::move(a), ua, std::move(b), ub, e.line, pre, isUnsigned);
+        VT ta, tb;
+        ExprPtr a = lower(*e.kids[0], pre, ta);
+        ExprPtr b = lower(*e.kids[1], pre, tb);
+        return binary(e.op, std::move(a), ta, std::move(b), tb, e.line, pre, t);
     }
 
-    static ExprPtr flipSign(ExprPtr x) {
-        if (x->kind == ExprKind::IntConst) return makeIntConst(x->intValue ^ INT_MIN);
-        return makeBinOp(ExprKind::BitXor, std::move(x), makeIntConst(INT_MIN));
+    // x with its sign bit flipped (32 or 64 bits): unsigned order is signed
+    // order of the flipped values.
+    static ExprPtr flipSign(ExprPtr x, bool w = false) {
+        if (!w && x->kind == ExprKind::IntConst) return makeIntConst(x->intValue ^ INT_MIN);
+        return makeBinOp(ExprKind::BitXor, std::move(x), w ? k64(LLONG_MIN) : makeIntConst(INT_MIN));
     }
 
     // A pure operand used twice: a variable or constant as is, anything else
@@ -1027,25 +1115,48 @@ struct Translator {
         return makeVar(t);
     }
 
-    static ExprPtr unsignedGe(ExprPtr a, ExprPtr b) {
-        return makeBinOp(ExprKind::Ge, flipSign(std::move(a)), flipSign(std::move(b)));
+    static ExprPtr unsignedGe(ExprPtr a, ExprPtr b, bool w = false) {
+        return makeBinOp(ExprKind::Ge, flipSign(std::move(a), w), flipSign(std::move(b), w));
     }
 
-    // Unsigned `a / b` or `a % b` with signed Mini-C division only (Hacker's
-    // Delight 9-3, log 196). For a below 2^31 and b in 1..2^31-1, signed
-    // division is already right. A divisor of 2^31 or more makes the quotient
-    // a >= b (0 or 1). Otherwise, with a at or above 2^31, q = ((a >>> 1) / b) << 1
+    // Logical `a >> b` at 32 or 64 bits (as unsigned) with the arithmetic
+    // Mini-C shift: the copied sign bits cleared, mask = ~((MIN >> b) << 1).
+    // A count outside the type's width still fails, as it is undefined in C.
+    ExprPtr logicalShr(ExprPtr a, ExprPtr b, bool w, std::vector<StmtPtr>& pre) {
+        int bits = w ? 64 : 32;
+        if (b->kind == ExprKind::IntConst && b->intValue >= 0 && b->intValue < bits) {
+            int n = b->intValue;
+            if (n == 0) return a;
+            ExprPtr mask = w ? k64(static_cast<long long>(~0ULL >> n))
+                             : makeIntConst(static_cast<int>(0xFFFFFFFFu >> n));
+            return makeBinOp(ExprKind::BitAnd, makeBinOp(ExprKind::Shr, std::move(a), std::move(b)), std::move(mask));
+        }
+        ExprPtr n = reusable(std::move(b), pre);
+        ExprPtr high = makeBinOp(ExprKind::Shl,
+                                 makeBinOp(ExprKind::Shr, w ? k64(LLONG_MIN) : makeIntConst(INT_MIN), n->clone()),
+                                 makeIntConst(1));
+        return makeBinOp(ExprKind::BitAnd, makeBinOp(ExprKind::Shr, std::move(a), std::move(n)),
+                         makeBinOp(ExprKind::BitXor, std::move(high), makeIntConst(-1)));
+    }
+
+    // Unsigned `a / b` or `a % b` (32 bits on the 32-bit machine, or 64
+    // bits: `w`) with signed Mini-C division only (Hacker's Delight 9-3, log
+    // 196). For a below 2^(N-1) and b in 1..2^(N-1)-1, signed division is
+    // already right. A divisor of 2^(N-1) or more makes the quotient a >= b
+    // (0 or 1). Otherwise, with a at or above 2^(N-1), q = ((a >>> 1) / b) << 1
     // is the quotient or one less: one more when a - q*b is still >= b. The
     // remainder is a - q*b. A zero divisor still fails, as in C.
-    ExprPtr unsignedDivide(bool divide, ExprPtr a, ExprPtr b, std::vector<StmtPtr>& pre) {
+    ExprPtr unsignedDivide(bool divide, ExprPtr a, ExprPtr b, std::vector<StmtPtr>& pre, bool w = false) {
         if (b->kind == ExprKind::IntConst) {
-            uint32_t d = static_cast<uint32_t>(b->intValue);
+            uint64_t d = w ? static_cast<uint64_t>(static_cast<long long>(b->intValue))
+                           : static_cast<uint32_t>(b->intValue);
             if (d != 0 && (d & (d - 1)) == 0) {  // a power of two
-                if (!divide) return makeBinOp(ExprKind::BitAnd, std::move(a), makeIntConst(static_cast<int>(d - 1)));
+                if (!divide)
+                    return makeBinOp(ExprKind::BitAnd, std::move(a),
+                                     w ? k64(static_cast<long long>(d - 1)) : makeIntConst(static_cast<int>(d - 1)));
                 int n = 0;
-                while ((1u << n) != d) ++n;
-                bool unused = false;
-                return binary(">>", std::move(a), true, makeIntConst(n), false, 0, pre, unused);
+                while ((1ULL << n) != d) ++n;
+                return logicalShr(std::move(a), makeIntConst(n), w, pre);
             }
             if (d == 0) return makeBinOp(divide ? ExprKind::Div : ExprKind::Mod, std::move(a), std::move(b));
         }
@@ -1056,13 +1167,13 @@ struct Translator {
             // q = ((x >>> 1) / y) << 1; if (x - q*y >= y) q = q + 1;
             std::vector<StmtPtr> body;
             ExprPtr half = makeBinOp(ExprKind::BitAnd, makeBinOp(ExprKind::Shr, x->clone(), makeIntConst(1)),
-                                     makeIntConst(INT_MAX));
+                                     w ? k64(LLONG_MAX) : makeIntConst(INT_MAX));
             body.push_back(makeAssign(q, makeBinOp(ExprKind::Shl, makeBinOp(ExprKind::Div, std::move(half), y->clone()),
                                                    makeIntConst(1))));
             ExprPtr rest = makeBinOp(ExprKind::Sub, x->clone(), makeBinOp(ExprKind::Mul, makeVar(q), y->clone()));
             std::vector<StmtPtr> bump;
             bump.push_back(makeAssign(q, makeBinOp(ExprKind::Add, makeVar(q), makeIntConst(1))));
-            body.push_back(makeIf(unsignedGe(std::move(rest), y->clone()), std::move(bump)));
+            body.push_back(makeIf(unsignedGe(std::move(rest), y->clone(), w), std::move(bump)));
             return body;
         };
         std::vector<StmtPtr> small, large;
@@ -1072,12 +1183,12 @@ struct Translator {
                                     std::move(large));
         bool constantDivisor = y->kind == ExprKind::IntConst;
         if (constantDivisor && y->intValue < 0) {
-            pre.push_back(makeAssign(q, unsignedGe(x->clone(), y->clone())));
+            pre.push_back(makeAssign(q, unsignedGe(x->clone(), y->clone(), w)));
         } else if (constantDivisor) {
             pre.push_back(std::move(byDividend));
         } else {
             std::vector<StmtPtr> huge, rest;
-            huge.push_back(makeAssign(q, unsignedGe(x->clone(), y->clone())));
+            huge.push_back(makeAssign(q, unsignedGe(x->clone(), y->clone(), w)));
             rest.push_back(std::move(byDividend));
             pre.push_back(makeIf(makeBinOp(ExprKind::Lt, y->clone(), makeIntConst(0)), std::move(huge), std::move(rest)));
         }
@@ -1085,13 +1196,39 @@ struct Translator {
         return makeBinOp(ExprKind::Sub, std::move(x), makeBinOp(ExprKind::Mul, makeVar(q), std::move(y)));
     }
 
-    // `a op b` under C's usual arithmetic conversions for int / unsigned.
-    ExprPtr binary(const std::string& op, ExprPtr a, bool ua, ExprPtr b, bool ub, int /*line*/,
-                   std::vector<StmtPtr>& pre, bool& isUnsigned) {
+    // `a op b` under C's usual arithmetic conversions (log 221: VT, LP64).
+    ExprPtr binary(const std::string& op, ExprPtr a, VT ta, ExprPtr b, VT tb, int /*line*/,
+                   std::vector<StmtPtr>& pre, VT& t) {
         ExprKind k = binaryKinds().at(op);
         bool shift = k == ExprKind::Shl || k == ExprKind::Shr;
-        bool u = shift ? ua : (ua || ub);  // a shift has its left operand's type
-        isUnsigned = u && !isBoolKind(k);
+        VT c = shift ? ta : commonType(ta, tb);  // a shift has its left operand's type
+        if (!shift) {
+            a = widen(std::move(a), ta, c);
+            b = widen(std::move(b), tb, c);
+        }
+        t = isBoolKind(k) ? VT{} : c;
+        if (c.w) {
+            if (!c.u) return makeBinOp(k, std::move(a), std::move(b));
+            switch (k) {
+                case ExprKind::Lt:
+                case ExprKind::Gt:
+                case ExprKind::Le:
+                case ExprKind::Ge:
+                    return makeBinOp(k, flipSign(std::move(a), true), flipSign(std::move(b), true));
+                case ExprKind::Shr: return logicalShr(std::move(a), std::move(b), true, pre);
+                case ExprKind::Div:
+                case ExprKind::Mod: return unsignedDivide(k == ExprKind::Div, std::move(a), std::move(b), pre, true);
+                default: return makeBinOp(k, std::move(a), std::move(b));
+            }
+        }
+        ExprPtr r = binary32(k, std::move(a), std::move(b), c.u, pre);
+        // word64: a 32-bit result that can leave the 32-bit range wraps back.
+        bool wraps = k == ExprKind::Add || k == ExprKind::Sub || k == ExprKind::Mul || k == ExprKind::Shl ||
+                     (k == ExprKind::Div && !c.u);
+        return word64 && wraps ? sext32(std::move(r)) : std::move(r);
+    }
+
+    ExprPtr binary32(ExprKind k, ExprPtr a, ExprPtr b, bool u, std::vector<StmtPtr>& pre) {
         if (!u) return makeBinOp(k, std::move(a), std::move(b));
         switch (k) {
             case ExprKind::Lt:
@@ -1100,25 +1237,19 @@ struct Translator {
             case ExprKind::Ge:
                 // Unsigned order is signed order with the sign bit flipped.
                 return makeBinOp(k, flipSign(std::move(a)), flipSign(std::move(b)));
-            case ExprKind::Shr: {
-                // Logical shift: the arithmetic one with the copied sign bits
-                // cleared, mask = ~((INT_MIN >> b) << 1). A count outside 0..31
-                // still fails, as it is undefined in C.
-                if (b->kind == ExprKind::IntConst && b->intValue >= 0 && b->intValue < 32) {
-                    int n = b->intValue;
-                    if (n == 0) return a;
-                    int mask = static_cast<int>(0xFFFFFFFFu >> n);
-                    return makeBinOp(ExprKind::BitAnd, makeBinOp(ExprKind::Shr, std::move(a), std::move(b)),
-                                     makeIntConst(mask));
+            case ExprKind::Shr:
+                if (word64) {
+                    // the zero-extended value shifted; only a zero count can
+                    // leave the int range
+                    bool positive = b->kind == ExprKind::IntConst && b->intValue > 0;
+                    ExprPtr r = makeBinOp(ExprKind::Shr, zext32(std::move(a)), std::move(b));
+                    return positive ? std::move(r) : sext32(std::move(r));
                 }
-                ExprPtr n = reusable(std::move(b), pre);
-                ExprPtr high = makeBinOp(ExprKind::Shl, makeBinOp(ExprKind::Shr, makeIntConst(INT_MIN), n->clone()),
-                                         makeIntConst(1));
-                return makeBinOp(ExprKind::BitAnd, makeBinOp(ExprKind::Shr, std::move(a), std::move(n)),
-                                 makeBinOp(ExprKind::BitXor, std::move(high), makeIntConst(-1)));
-            }
+                return logicalShr(std::move(a), std::move(b), false, pre);
             case ExprKind::Div:
             case ExprKind::Mod:
+                if (word64)  // exact on the zero-extended values
+                    return sext32(makeBinOp(k, zext32(std::move(a)), zext32(std::move(b))));
                 return unsignedDivide(k == ExprKind::Div, std::move(a), std::move(b), pre);
             default:
                 // + - * << & | ^ == != : the same bits as for int.
@@ -1126,7 +1257,7 @@ struct Translator {
         }
     }
 
-    ExprPtr inlineCall(const CExpr& e, std::vector<StmtPtr>& pre, bool& isUnsigned) {
+    ExprPtr inlineCall(const CExpr& e, std::vector<StmtPtr>& pre, VT& rt) {
         auto h = helpers.find(e.name);
         if (h == helpers.end()) failAt(e.line, "call to '" + e.name + "': not a function defined in this file");
         if (!h->second.error.empty()) failAt(e.line, "cannot inline '" + e.name + "': " + h->second.error);
@@ -1136,29 +1267,32 @@ struct Translator {
             failAt(e.line, "'" + e.name + "' takes " + std::to_string(h->second.params.size()) + " arguments");
         std::map<std::string, int> bound;
         for (size_t k = 0; k < e.kids.size(); ++k) {
-            bool argUnsigned = false;
-            ExprPtr v = lower(*e.kids[k], pre, argUnsigned);
+            VT at;
+            ExprPtr v = lower(*e.kids[k], pre, at);
             const CType& ptype = h->second.paramTypes[k];
+            VT pt = vtOf(ptype);
             int t;
             // An argument variable is used directly (temporaries never write
             // user variables) when its value already has the parameter's type.
             if (v->kind == ExprKind::Var &&
-                (varType(v->varIndex).same(ptype) || (!ptype.narrow() && argUnsigned == ptype.isUnsigned))) {
+                (varType(v->varIndex).same(ptype) || (!ptype.narrow() && at.u == pt.u && at.w == pt.w))) {
                 t = v->varIndex;
             } else {
                 t = newTemp();
-                pre.push_back(makeAssign(t, convert(std::move(v), ptype)));
-                if (ptype.narrow() || ptype.isUnsigned) varTypes[t] = ptype;
+                pre.push_back(makeAssign(t, convert(std::move(v), at, ptype)));
+                if (ptype.narrow() || ptype.isUnsigned || ptype.wide) varTypes[t] = ptype;
             }
             bound[h->second.params[k]] = t;
         }
         auto saved = std::move(scopes);
         scopes = {bound};
         inlining.push_back(e.name);
-        ExprPtr r = convert(lower(*h->second.expr, pre), h->second.returnType);
+        VT bt;
+        ExprPtr body = lower(*h->second.expr, pre, bt);
+        ExprPtr r = convert(std::move(body), bt, h->second.returnType);
         inlining.pop_back();
         scopes = std::move(saved);
-        isUnsigned = h->second.returnType.promotedUnsigned();
+        rt = vtOf(h->second.returnType);
         return r;
     }
 
@@ -1274,24 +1408,24 @@ struct Translator {
         ExprPtr ix = element ? scalarAddress(*target, pre, elemUnsigned) : nullptr;
         int var = element ? -1 : lookup(target->name, line);
         ExprPtr value;
+        VT tv;
         if (op == "=") {
-            value = lower(*parseExpr(), pre);
+            value = lower(*parseExpr(), pre, tv);
             if (isPunct("=")) failAt(line, "chained assignment not supported");
         } else {
             if (element) ix = reusable(std::move(ix), pre);
             ExprPtr cur = element ? makeArrayAccess(ix->clone()) : makeVar(var);
             if (element && elemType.narrow() && target->op != "field") cur = convert(std::move(cur), elemType);
-            bool curUnsigned = element ? elemUnsigned : varType(var).promotedUnsigned(), operandUnsigned = false,
-                 unused = false;
-            ExprPtr operand = increment ? makeIntConst(1) : lower(*parseExpr(), pre, operandUnsigned);
-            value = binary(op, std::move(cur), curUnsigned, std::move(operand), operandUnsigned, line, pre, unused);
+            VT curType = element ? VT{elemUnsigned, false} : vtOf(varType(var)), operandType;
+            ExprPtr operand = increment ? makeIntConst(1) : lower(*parseExpr(), pre, operandType);
+            value = binary(op, std::move(cur), curType, std::move(operand), operandType, line, pre, tv);
         }
         appendAll(out, pre);
         if (element) {
-            if (elemType.narrow() && target->op != "field") value = convert(std::move(value), elemType);
+            if (elemType.narrow() && target->op != "field") value = convert(std::move(value), tv, elemType);
             out.push_back(makeAssignArray(std::move(ix), std::move(value)));
         } else {
-            out.push_back(makeAssign(var, convert(std::move(value), varType(var))));
+            out.push_back(makeAssign(var, convert(std::move(value), tv, varType(var))));
         }
     }
 
@@ -1339,10 +1473,12 @@ struct Translator {
             std::string name = ident();
             if (isPunct("[")) failAt(line, "local arrays not supported");
             int v = nextVar++;
-            if (type.narrow() || type.isUnsigned) varTypes[v] = type;
+            if (type.narrow() || type.isUnsigned || type.wide) varTypes[v] = type;
             if (eat("=")) {
                 std::vector<StmtPtr> pre;
-                ExprPtr init = convert(lower(*parseExpr(), pre), type);
+                VT ti;
+                ExprPtr init = lower(*parseExpr(), pre, ti);
+                init = convert(std::move(init), ti, type);
                 appendAll(out, pre);
                 out.push_back(makeAssign(v, std::move(init)));
             }
@@ -1501,9 +1637,19 @@ struct Translator {
             if (abi.returnsValue) {
                 if (isPunct(";")) failAt(line, "return without a value in an int function");
                 std::vector<StmtPtr> pre;
-                ExprPtr v = convert(lower(*parseExpr(), pre), returnType);
-                appendAll(out, pre);
-                out.push_back(makeAssignArray(makeIntConst(0), std::move(v)));
+                VT tr;
+                ExprPtr v = lower(*parseExpr(), pre, tr);
+                v = convert(std::move(v), tr, returnType);
+                if (word64 && returnType.wide) {
+                    // log 221: a 64-bit result as two ints, low then high
+                    v = reusable(std::move(v), pre);
+                    appendAll(out, pre);
+                    out.push_back(makeAssignArray(makeIntConst(1), makeBinOp(ExprKind::Shr, v->clone(), makeIntConst(32))));
+                    out.push_back(makeAssignArray(makeIntConst(0), std::move(v)));
+                } else {
+                    appendAll(out, pre);
+                    out.push_back(makeAssignArray(makeIntConst(0), std::move(v)));
+                }
             } else if (!isPunct(";")) {
                 failAt(line, "return with a value in a void function");
             }
@@ -1659,6 +1805,7 @@ struct Translator {
         if (abi.returnsValue) {
             returnType = intType();
             abi.returnType = returnType.spelling;
+            abi.returnWide = returnType.wide;
         } else {
             ++pos;
         }
@@ -1710,6 +1857,7 @@ struct Translator {
         scopes.emplace_back();
         bool anyPointer = false;
         for (const auto& p : params) anyPointer = anyPointer || p.pointer;
+        if (anyPointer && abi.returnWide) failAt(params[0].line, "array functions with a 64-bit result not supported");
         if (anyPointer && params.size() == 1 && params[0].sd) {
             // log 208d: f(struct S *s): arr holds the one struct's fields
             const StructDef& sd = *params[0].sd;
@@ -1741,7 +1889,7 @@ struct Translator {
                 ptrs[arrayName] = PtrVar{-1, abi.structFields, &sd};
             } else {
                 scopes.back()[params[1].name] = 0;
-                if (params[1].type.isUnsigned) varTypes[0] = params[1].type;
+                if (params[1].type.isUnsigned || params[1].type.wide) varTypes[0] = params[1].type;
                 ptrs[arrayName] = PtrVar{-1, 1, nullptr};
                 if (elemType.narrow()) {
                     // log 210: only the returned value is observed (no write-back)
@@ -1753,16 +1901,27 @@ struct Translator {
             if (params.empty()) failAt(peek().line, "functions without parameters not supported");
             if (!abi.returnsValue) failAt(peek().line, "a void function of scalars has no observable result");
             abi.kind = CFunctionAbi::Kind::Scalars;
-            // Log 219: 64-bit parameters are modelled in 32 bits like the other wide
-            // types; the wide32 gate rejects the function where that is wrong.
+            // Log 221: a 64-bit parameter takes two ints of arr, low then high.
+            int slot = 0;
             for (size_t i = 0; i < params.size(); ++i) {
                 int v = nextVar++;
+                const CType& pt = params[i].type;
                 scopes.back()[params[i].name] = v;
-                if (params[i].type.narrow() || params[i].type.isUnsigned) varTypes[v] = params[i].type;
-                // The caller converts the argument to the parameter's type.
-                prologue.push_back(
-                    makeAssign(v, convert(makeArrayAccess(makeIntConst(static_cast<int>(i))), params[i].type)));
+                if (pt.narrow() || pt.isUnsigned || pt.wide) varTypes[v] = pt;
+                if (pt.wide) {
+                    ExprPtr hi = makeBinOp(ExprKind::Shl, makeArrayAccess(makeIntConst(slot + 1)), makeIntConst(32));
+                    prologue.push_back(makeAssign(
+                        v, makeBinOp(ExprKind::BitOr, std::move(hi), zext32(makeArrayAccess(makeIntConst(slot))))));
+                    abi.paramSlots.push_back(2);
+                    slot += 2;
+                } else {
+                    // The caller converts the argument to the parameter's type.
+                    prologue.push_back(makeAssign(v, convert(makeArrayAccess(makeIntConst(slot)), pt)));
+                    abi.paramSlots.push_back(1);
+                    slot += 1;
+                }
             }
+            abi.inputSlots = std::max(slot, returnType.wide && abi.returnsValue ? 2 : 1);
         }
         for (const auto& p : params) {
             abi.params.push_back(p.name);
@@ -1844,7 +2003,13 @@ int maxVar(const Stmt& s) {
 
 // ---------------------------------------------------------------- emitter
 
+// Log 221: on the word64 machine the scalars are `long long` and + - * <<
+// wrap through `unsigned long long`.
+thread_local bool emitWord64 = false;
+
 std::string cExpr(const Expr& e, const std::string& arrName) {
+    const char* sT = emitWord64 ? "long long" : "int";
+    const char* uT = emitWord64 ? "unsigned long long" : "unsigned";
     switch (e.kind) {
         case ExprKind::IntConst:
             if (e.intValue == INT_MIN) return "(-2147483647 - 1)";
@@ -1856,7 +2021,7 @@ std::string cExpr(const Expr& e, const std::string& arrName) {
         case ExprKind::AuxAccess:
             return "aux[" + cExpr(*e.lhs, arrName) + "]";
         case ExprKind::Shl:
-            return "((int)((unsigned)" + cExpr(*e.lhs, arrName) + " << " + cExpr(*e.rhs, arrName) + "))";
+            return std::string("((") + sT + ")((" + uT + ")" + cExpr(*e.lhs, arrName) + " << " + cExpr(*e.rhs, arrName) + "))";
         case ExprKind::Add:
         case ExprKind::Sub:
         case ExprKind::Mul: {
@@ -1865,7 +2030,7 @@ std::string cExpr(const Expr& e, const std::string& arrName) {
             // wrapping was miscompiled inside SQLite (built without -fwrapv)
             // and corrupted its database.
             const char* op = e.kind == ExprKind::Add ? " + " : e.kind == ExprKind::Sub ? " - " : " * ";
-            return "((int)((unsigned)" + cExpr(*e.lhs, arrName) + op + "(unsigned)" + cExpr(*e.rhs, arrName) + "))";
+            return std::string("((") + sT + ")((" + uT + ")" + cExpr(*e.lhs, arrName) + op + "(" + uT + ")" + cExpr(*e.rhs, arrName) + "))";
         }
         default:
             break;
@@ -1886,14 +2051,16 @@ struct Emitter {
     // only array write is its result, so the caller's array stays untouched).
     bool liftReturn = false;
 
-    // Log 219: an unsigned 64-bit result holds the zero-extended 32-bit value
-    // (a plain int would be sign-extended: 0xffffffff -> 2^64 - 1).
-    std::string retCast;
+    std::string retCast;  // unused since log 221 (was: wide32 unsigned results)
 
-    explicit Emitter(const CFunctionAbi& a) : abi(a) {
-        const std::string& t = a.returnType;
-        if (a.wide32 && (t == "size_t" || t == "uint64_t" || t == "uintptr_t" || t.rfind("unsigned long", 0) == 0))
-            retCast = "(unsigned)";
+    explicit Emitter(const CFunctionAbi& a) : abi(a) {}
+
+    // The function's result read back from the array: arr[0], or (log 221) a
+    // 64-bit result rebuilt from arr[0] (low) and arr[1] (high).
+    std::string resultExpr() const {
+        if (!abi.returnWide) return arrName + "[0]";
+        return "(" + abi.returnType + ")(((unsigned long long)(unsigned)" + arrName + "[1] << 32) | (unsigned)" +
+               arrName + "[0])";
     }
 
     static bool isResultWrite(const Stmt& s) {
@@ -1960,7 +2127,7 @@ struct Emitter {
                     << "[i_] = " << arrName << "[j_]; " << arrName << "[j_] = t_; }\n";
                 return false;
             case StmtKind::Return:
-                out << pad << (abi.returnsValue ? "return " + retCast + arrName + "[0];\n" : std::string("return;\n"));
+                out << pad << (abi.returnsValue ? "return " + resultExpr() + ";\n" : std::string("return;\n"));
                 return true;
             case StmtKind::Continue:
                 out << pad << "continue;\n";
@@ -2024,6 +2191,17 @@ CImport importCFunction(const std::string& source, const std::string& funcName) 
         throw CImportError(funcName.empty() ? "several functions (" + names + "): choose one with --func"
                                             : "function '" + funcName + "' not found (have: " + names + ")");
     }
+    // Log 221: a 64-bit type or literal anywhere in the functions puts the
+    // program on the word64 machine (decided before any lowering).
+    {
+        static const std::set<std::string> wideWords = {"long",    "size_t",    "ssize_t",  "uint64_t",
+                                                        "int64_t", "ptrdiff_t", "intptr_t", "uintptr_t"};
+        for (const auto& d : defs)
+            for (size_t k = d.start; k < d.end; ++k)
+                if ((t.toks[k].kind == Tok::Ident && wideWords.count(t.toks[k].text)) ||
+                    (t.toks[k].kind == Tok::Number && t.toks[k].isLong))
+                    t.word64 = true;
+    }
     for (const auto& d : defs)
         if (&d != chosen) t.parseHelper(d);
     t.pos = chosen->start;
@@ -2043,7 +2221,10 @@ CImport importCFunction(const std::string& source, const std::string& funcName) 
         program->body.insert(program->body.begin(), makeAssign(copy, makeVar(0)));
     }
     t.abi.numVars = std::max(t.nextVar, maxVar(*program) + 1);
-    t.abi.wide32 = t.wideUsed;
+    t.abi.wide32 = false;
+    t.abi.word64 = t.word64;
+    if (t.abi.kind == CFunctionAbi::Kind::Scalars && t.abi.inputSlots == 0)
+        t.abi.inputSlots = static_cast<int>(t.abi.params.size());
     return {std::move(program), t.abi};
 }
 
@@ -2055,9 +2236,11 @@ std::string emitCFunction(const Stmt& program, const CFunctionAbi& abi) {
     int numVars = std::max(abi.numVars, maxVar(program) + 1);
 
     Emitter em(abi);
+    emitWord64 = abi.word64;
+    const char* word = abi.word64 ? "long long" : "int";
     std::ostringstream& out = em.out;
     out << "/* Generated by algosearch from Mini-C (+ - * wrap through unsigned; / % and shifts as in C). */\n";
-    if (abi.wide32) out << "/* 64-bit types computed in 32 bits: valid while their values fit (log 210). */\n#include <stddef.h>\n#include <stdint.h>\n";
+    if (abi.word64) out << "/* 64-bit scalars (log 221): + - * << wrap through unsigned long long. */\n#include <stddef.h>\n#include <stdint.h>\n";
     // The original's signature; inside, every value is an int with the same
     // bits (gcc converts unsigned <-> int modulo 2^32).
     auto type = [&](size_t i) { return (i < abi.paramTypes.size() ? abi.paramTypes[i] : std::string("int")) + " "; };
@@ -2089,7 +2272,7 @@ std::string emitCFunction(const Stmt& program, const CFunctionAbi& abi) {
         }
     } else if (abi.kind == CFunctionAbi::Kind::Array) {
         out << abi.pointee << " *" << names[0] << ", " << type(1) << names[1] << ") {\n";
-        out << "    int v0 = " << names[1] << ";\n";
+        out << "    " << word << " v0 = " << names[1] << ";\n";
         em.arrName = names[0];
         if (abi.returnsValue) {
             if (writesArrayBeyondResult(program.body, /*topLevel=*/true)) {
@@ -2105,15 +2288,26 @@ std::string emitCFunction(const Stmt& program, const CFunctionAbi& abi) {
     } else {
         for (size_t i = 0; i < names.size(); ++i) out << (i ? ", " : "") << type(i) << names[i];
         out << ") {\n";
-        out << "    int arr[" << names.size() << "] = {";
-        for (size_t i = 0; i < names.size(); ++i) out << (i ? ", " : "") << names[i];
+        // log 221: a 64-bit argument as two ints, low then high
+        size_t slots = abi.word64 ? static_cast<size_t>(abi.inputSlots) : names.size();
+        out << "    int arr[" << slots << "] = {";
+        size_t written = 0;
+        for (size_t i = 0; i < names.size(); ++i) {
+            bool two = i < abi.paramSlots.size() && abi.paramSlots[i] == 2;
+            if (two)
+                out << (written ? ", " : "") << "(int)" << names[i] << ", (int)((unsigned long long)" << names[i] << " >> 32)";
+            else
+                out << (written ? ", " : "") << names[i];
+            written += two ? 2 : 1;
+        }
+        for (; written < slots; ++written) out << ", 0";
         out << "};\n";
-        out << "    int v0 = " << names.size() << ";\n";
+        out << "    " << word << " v0 = " << slots << ";\n";
         em.arrName = "arr";
-        em.liftReturn = true;
+        em.liftReturn = !abi.returnWide;
     }
     if (numVars > 1) {
-        out << "    int";
+        out << "    " << word;
         for (int v = 1; v < numVars; ++v) out << (v > 1 ? "," : "") << " v" << v << " = 0";
         out << ";\n";
     }
@@ -2123,7 +2317,7 @@ std::string emitCFunction(const Stmt& program, const CFunctionAbi& abi) {
         out << "    for (int k_ = 0; k_ < v0; k_++) aux[k_] = 0;\n";
     }
     bool returned = em.list(program.body, 1, /*topLevel=*/true);
-    if (!returned && abi.returnsValue) out << "    return " << em.arrName << "[0];\n";
+    if (!returned && abi.returnsValue) out << "    return " << em.resultExpr() << ";\n";
     out << "}\n";
     return out.str();
 }
@@ -2157,9 +2351,31 @@ std::string abiAdapter(const CFunctionAbi& abi, const std::string& name, const s
     return "void " + name + "(int *a, int n) { (void)n; " + call + "; }\n";
 }
 
+std::vector<int> abiExpandArgs(const CFunctionAbi& abi, const std::vector<int>& args,
+                               const std::function<bool(int&)>& randomHigh) {
+    if (!abi.word64 || abi.kind != CFunctionAbi::Kind::Scalars) return args;
+    std::vector<int> out;
+    for (size_t i = 0; i < args.size(); ++i) {
+        out.push_back(args[i]);
+        if (i < abi.paramSlots.size() && abi.paramSlots[i] == 2) {
+            int hi = args[i] < 0 ? -1 : 0;
+            if (randomHigh) randomHigh(hi);
+            out.push_back(hi);
+        }
+    }
+    while (out.size() < static_cast<size_t>(abi.inputSlots)) out.push_back(0);
+    return out;
+}
+
+bool abiUnary32(const CFunctionAbi& abi) {
+    if (abi.kind != CFunctionAbi::Kind::Scalars || abi.params.size() != 1 || abi.returnWide) return false;
+    return abi.paramSlots.empty() || abi.paramSlots[0] == 1;
+}
+
 std::vector<int> abiResult(const CFunctionAbi& abi, const std::vector<int>& finalArray) {
     if (abi.returnsValue) {
         if (finalArray.empty()) return {};
+        if (abi.returnWide) return finalArray.size() < 2 ? std::vector<int>{} : std::vector<int>{finalArray[0], finalArray[1]};
         return {finalArray[0]};
     }
     return finalArray;

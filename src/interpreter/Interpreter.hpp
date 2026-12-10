@@ -66,6 +66,13 @@ public:
     // default: every search reproduces prior behavior exactly.
     void setWrapArithmetic(bool on) { wrapArithmetic_ = on; }
 
+    // Log 221, word64: scalar variables and expressions are 64-bit (Shl/Shr
+    // take 0..63, Mul overflow checks/wraps at 64 bits). The array stays int:
+    // a read sign-extends, a write keeps the low 32 bits. Off by default: the
+    // 32-bit machine runs the original code path unchanged.
+    void setWord64(bool on) { word64_ = on; }
+    bool word64() const { return word64_; }
+
     // Weighted dynamic cost (interpreter/CostModel.hpp) of each run, read
     // back with lastCost() on the same thread right after run(). Null (the
     // default) turns accounting off; nothing else about a run changes.
@@ -73,6 +80,10 @@ public:
     static long long lastCost() { return lastCost_; }
 
 private:
+    template <class W>
+    friend RunStatus runWith(const Interpreter&, const Stmt&, const std::vector<int>&, int, std::vector<int>&, long*,
+                             std::vector<int>*);
+    bool word64_ = false;
     static thread_local long long lastCost_;
     const CostModel* costModel_ = nullptr;
     bool wrapArithmetic_ = false;

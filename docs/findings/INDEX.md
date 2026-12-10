@@ -394,3 +394,4 @@ Generated from the headers of `FINDINGS.md` as it stood at commit `5706b0c` (tag
 | 218. Rosetta A/B with recipes (12 -> 23 robust gains, 0 worse); _Bool import (+28 Rosetta, +6 TheAlgorithms) | 11_sections_121-125.md | 3809 |
 | 219. 64-bit params in wide32; A/B on 94 new functions: 10 -> 31 robust gains with recipes, 1 loss | 11_sections_121-125.md | 3823 |
 | 220. SQLite census: 10/2,528 import, no recipe match, nothing to splice | 11_sections_121-125.md | 3840 |
+| 221. Real 64-bit (word64): 85/94 search, mul_mod 1.2-1.95x; 3 wrong winners -> related/lcm-multiple fuzz inputs | 11_sections_121-125.md | 3849 |

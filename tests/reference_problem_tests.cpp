@@ -5,6 +5,7 @@
 #include "interpreter/Interpreter.hpp"
 #include "language/Parser.hpp"
 #include "problems/ReferenceProblem.hpp"
+#include "core/Random.hpp"
 #include "search/Benchmark.hpp"
 #include "superopt/CFrontend.hpp"
 #include "test_framework.hpp"
@@ -121,4 +122,23 @@ TEST(reference_problem_level_one_catches_a_loop_that_reads_an_empty_array) {
     CHECK(bad != nullptr);
     CHECK(solvesLevels(p, *bad, {2, 3, 5, 9}));  // right whenever n >= 2
     CHECK(!solvesLevels(p, *bad, {1}));          // the empty array exposes it
+}
+
+// Log 221b: a wrong winner of divisible(uint64_t n, uint64_t d) passed the
+// search because random 64-bit inputs almost never have d >= 2^32 dividing n.
+// Related 64-bit arguments must hit that case.
+TEST(reference_problem_structured_wide_inputs_hit_large_divisors) {
+    ReferenceProblem p = fromSource("int f(unsigned long n, unsigned long d) { return d && n % d == 0; }");
+    CHECK(p.word64());
+    Random rng(5);
+    int hits = 0;
+    for (int i = 0; i < 1000; ++i) {
+        std::vector<int> in = p.structuredWide(rng);
+        CHECK_EQ(in.size(), size_t{4});
+        unsigned long long n = (static_cast<unsigned long long>(static_cast<unsigned>(in[1])) << 32) | static_cast<unsigned>(in[0]);
+        unsigned long long d = (static_cast<unsigned long long>(static_cast<unsigned>(in[3])) << 32) | static_cast<unsigned>(in[2]);
+        if (d >> 32 && n % d == 0) ++hits;
+    }
+    CHECK(hits >= 50);
+    CHECK(fromSource("int f(int a, int b) { return a + b; }").structuredWide(rng).empty());
 }

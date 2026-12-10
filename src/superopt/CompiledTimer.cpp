@@ -132,9 +132,19 @@ std::string callFor(const CFunctionAbi& abi, const std::string& fn, const std::s
     if (byteType == "unsigned char") return "acc += " + fn + "(h_u8[i]);";
     if (byteType == "signed char") return "acc += " + fn + "(h_s8[i]);";
     if (abi.kind == CFunctionAbi::Kind::Scalars) {
+        // Log 221: a 64-bit argument is rebuilt from its two ints (low, high).
         std::string args;
-        for (size_t k = 0; k < abi.params.size(); ++k)
-            args += (k ? ", " : "") + argCast(abi, k) + "h_data[h_off[i] + " + std::to_string(k) + "]";
+        size_t slot = 0;
+        for (size_t k = 0; k < abi.params.size(); ++k) {
+            auto at = [&](size_t j) { return "h_data[h_off[i] + " + std::to_string(j) + "]"; };
+            bool two = k < abi.paramSlots.size() && abi.paramSlots[k] == 2;
+            if (two)
+                args += std::string(k ? ", " : "") + "(" + abi.paramTypes[k] + ")(((unsigned long long)(unsigned)" +
+                        at(slot + 1) + " << 32) | (unsigned)" + at(slot) + ")";
+            else
+                args += (k ? ", " : "") + argCast(abi, k) + at(slot);
+            slot += two ? 2 : 1;
+        }
         return "acc += " + fn + "(" + args + ");";
     }
     std::string target = needsAdapter(abi) ? fn + "_abi" : fn;
