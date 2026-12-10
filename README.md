@@ -166,10 +166,10 @@ candidates to review, not as verified rewrites.
 
 ## Next steps
 
-1. **Real 64-bit semantics.** 64-bit parameters now import in `wide32`
-   mode (log 219: Rosetta 233, TheAlgorithms 63), but the gate refuses
-   functions whose values leave 32 bits (modular power, `mul_mod`, large
-   `gcd`, Fibonacci). A true 64-bit interpreter and emitter would admit them.
+1. **Recipes and step bounds for 64-bit** (log 221, branch `real64`). Real
+   64-bit semantics (`word64`) admits `mul_mod` and similar functions, but
+   recipes (`isPrime` 4.75x in 32 bits) are 32-bit only. Nine functions that
+   loop up to n time out on 64-bit inputs.
 2. **The `is_prime` loss** (log 219): with `--recipes --idiom-moves` the
    search misses the control's 3.9x rewrite in 30 s. Check whether more time
    or a recipe-first schedule recovers it.
