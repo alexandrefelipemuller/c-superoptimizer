@@ -7,6 +7,7 @@
 #include <climits>
 #include <cmath>
 #include <memory>
+#include <numeric>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -1271,11 +1272,36 @@ SuperoptResult Superoptimizer::run() {
     // exhaustive proof): 1,000,000 inputs, each argument random, a derived
     // constant of the reference and the candidate, one plus a small offset, or
     // a small value.
+    // Log 221c: a check_number(n) winner ("n % i == 0 for i in 1..20" ->
+    // "n == 0") passed every check: no random input is a multiple of
+    // lcm(1..20) = 232,792,560, a value absent from the source. Bases whose
+    // multiples hit such branches: each small constant c, lcm(1..c), and the
+    // lcm of all small constants.
+    auto multipleBases = [](const std::set<long long>& cs) {
+        auto lcm = [](unsigned long long a, unsigned long long b) -> unsigned long long {
+            if (!a || !b) return 0;
+            unsigned long long g = std::gcd(a, b), q = a / g;
+            return q > (~0ULL >> 1) / b ? 0 : q * b;  // 0 = overflow
+        };
+        std::set<unsigned long long> out;
+        unsigned long long all = 1;
+        for (long long c : cs) {
+            if (c < 2 || c > 64) continue;
+            out.insert(static_cast<unsigned long long>(c));
+            unsigned long long l = 1;
+            for (long long i = 2; i <= c && l; ++i) l = lcm(l, static_cast<unsigned long long>(i));
+            if (l) out.insert(l);
+            if (all) all = lcm(all, static_cast<unsigned long long>(c));
+        }
+        if (all > 1) out.insert(all);
+        return std::vector<unsigned long long>(out.begin(), out.end());
+    };
     auto scalarFuzzRefutes = [&](const Stmt& p) {
         std::set<long long> cs;
         collectConsts(problem_.referenceProgram(), cs);
         collectConsts(p, cs);
         std::vector<int> d = derivedConstants(cs), o;
+        std::vector<unsigned long long> bases = multipleBases(cs);
         Random r(config_.seed ^ 0xbb67ae8584caa73bULL);
         std::vector<int> in(abi.params.size());
         for (int i = 0; i < 1000000; ++i) {
@@ -1296,6 +1322,21 @@ SuperoptResult Superoptimizer::run() {
             });
             if (abi.word64 && (i & 1))
                 if (auto w = problem_.structuredWide(r); !w.empty()) full = std::move(w);
+            if (i % 4 == 2 && !bases.empty()) {  // log 221c: multiples of bases
+                full.clear();
+                for (size_t a = 0; a < abi.params.size(); ++a) {
+                    unsigned long long b = bases[static_cast<size_t>(r.uniformInt(0, static_cast<int>(bases.size()) - 1))];
+                    unsigned long long k = r.chance(0.5) ? static_cast<unsigned long long>(r.uniformInt(0, 9))
+                                                         : static_cast<unsigned long long>(r.engine()() >> r.uniformInt(0, 63));
+                    unsigned long long v = r.chance(0.8) ? b * k : static_cast<unsigned long long>(r.engine()());
+                    if (r.chance(0.1)) v = 0 - v;
+                    full.push_back(static_cast<int>(static_cast<unsigned>(v)));
+                    if (abi.word64 && a < abi.paramSlots.size() && abi.paramSlots[a] == 2)
+                        full.push_back(static_cast<int>(static_cast<unsigned>(v >> 32)));
+                }
+                if (abi.word64)
+                    while (full.size() < static_cast<size_t>(abi.inputSlots)) full.push_back(0);
+            }
             long steps = problem_.referenceSteps(full);
             if (steps >= 0 && !agrees(p, full, stepBudget(steps), o)) return true;
         }

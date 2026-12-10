@@ -19,6 +19,7 @@ Exit status 1 if any file fails to import or any result differs.
 import argparse
 import os
 import random
+import math
 import re
 import subprocess
 import sys
@@ -92,10 +93,45 @@ def structured_slots(slots, wret, rng):
     return out
 
 
-def gen_inputs(abi, params, n, rng, word64=None):
+def multiple_bases(source):
+    """Log 221c: bases whose multiples reach branches like "n % i == 0 for i
+    in 1..20" (lcm(1..20) never appears in the source): each small constant
+    c of the source, lcm(1..c), and the lcm of all of them."""
+    cs = {int(m) for m in re.findall(r"\b(\d+)[uUlL]*\b", source) if 2 <= int(m) <= 64}
+    out, every = set(), 1
+    for c in cs:
+        out.add(c)
+        out.add(math.lcm(*range(1, c + 1)))
+        every = math.lcm(every, c)
+    if every > 1:
+        out.add(every)
+    return sorted(b for b in out if b < 1 << 63)
+
+
+def multiple_slots(params, word64, bases, rng):
+    slots, wret = word64 if word64 else ([1] * params, False)
+    out = []
+    for k in slots:
+        v = rng.choice(bases) * (rng.randint(0, 9) if rng.random() < 0.5 else rng.getrandbits(64) >> rng.randrange(64))
+        if rng.random() < 0.2:
+            v = rng.getrandbits(64)
+        if rng.random() < 0.1:
+            v = -v
+        v &= M64
+        out.append(s32(v))
+        if k == 2:
+            out.append(s32(v >> 32))
+    while wret and len(out) < 2:
+        out.append(0)
+    return out
+
+
+def gen_inputs(abi, params, n, rng, word64=None, bases=()):
     lines = []
     for _ in range(n):
-        if abi == "scalars":
+        if abi == "scalars" and bases and rng.random() < 0.25:
+            vals = multiple_slots(params, word64, bases, rng)
+        elif abi == "scalars":
             vals = [rand_int(rng) for _ in range(params)]
             if word64 and 2 in word64[0] and rng.random() < 0.5:
                 vals = structured_slots(word64[0], word64[1], rng)
@@ -287,7 +323,7 @@ def check(path, algosearch, workdir, n_inputs, rng, min_compared, native_timeout
     if inputs_file:
         inputs = [l.strip() for l in open(inputs_file) if l.strip()][:n_inputs]
     else:
-        inputs = gen_inputs(abi, params, n_inputs, rng, word64)
+        inputs = gen_inputs(abi, params, n_inputs, rng, word64, multiple_bases(open(path).read()))
     with open(os.path.join(d, "inputs.txt"), "w") as f:
         f.write("\n".join(inputs) + "\n")
     interp = run([algosearch, "c-import", path, "--eval", os.path.join(d, "inputs.txt")])
